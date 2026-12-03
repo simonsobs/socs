@@ -1093,6 +1093,14 @@ class GalilAxisAgent:
 
         Parameters:
             axis (str): Axis to query (e.g. 'A')
+        
+        Notes:
+            The data collected is stored in session data in the structure::
+            >>> response.session['data']
+            {'axis': 'A',
+            'raw_state': 1,
+            'human_state': 'triggered',
+            'timestamp': 1601924450.9315426}
         """
         axis = params['axis']
 
@@ -1121,6 +1129,15 @@ class GalilAxisAgent:
 
         Parameters:
             axis (str): Axis to query (e.g. 'A')
+        
+        Notes:
+            The data collected is stored in session data in the structure::
+            >>> response.session['data']
+            {'axis': 'A',
+            'raw_state':0,
+            'human_state': 'not triggered',
+            'timestamp': 1601924450.9315426}
+
         """
         axis = params['axis']
 
