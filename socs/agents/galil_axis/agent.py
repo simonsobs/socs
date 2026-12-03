@@ -1114,7 +1114,7 @@ class GalilAxisAgent:
         return True, f"Axis {axis} forward limit: {human_state} (raw={state})"
 
     @ocs_agent.param('axis', type=str)
-    def get_reverse_limitswitch(self, sesion, params):
+    def get_reverse_limitswitch(self, session, params):
         """get_reverse_limitswitch(axis)
 
         **Task** - Returns reverse limit switch state for a given axis. 1 means not triggered, 0 means triggered.
