@@ -1093,7 +1093,7 @@ class GalilAxisAgent:
 
         Parameters:
             axis (str): Axis to query (e.g. 'A')
-        
+
         Notes:
             The data collected is stored in session data in the structure::
             >>> response.session['data']
@@ -1129,7 +1129,7 @@ class GalilAxisAgent:
 
         Parameters:
             axis (str): Axis to query (e.g. 'A')
-        
+
         Notes:
             The data collected is stored in session data in the structure::
             >>> response.session['data']
