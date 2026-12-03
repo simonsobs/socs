@@ -503,7 +503,7 @@ class GalilAxis(TCPInterface):
             return None, "unknown"
 
         # --- Interpret raw
-        human_state = "not triggered" if state == 1 else "triggered" if state == 0 else f"unknown ({state})"
+        human_state = "not triggered" if state == 1 else ("triggered" if state == 0 else f"unknown ({state})")
 
         return state, human_state
 
