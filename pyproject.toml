@@ -85,10 +85,10 @@ pfeiffer = [
     "pfeiffer-vacuum-protocol==0.4",
 ]
 # Pysmurf Controller Agent
-# TODO get from pip
+# sodetlib 0.7.0 introduces rogue 6 support
 pysmurf = [
-    # "sodetlib @ git+https://github.com/simonsobs/sodetlib.git@master",
-    # "sotodlib @ git+https://github.com/simonsobs/sotodlib.git@master",
+    "sodetlib>=0.7",
+    "sotodlib",
 ]
 # SMuRF File Emulator, SMuRF Stream Simulator
 smurf_sim = [
