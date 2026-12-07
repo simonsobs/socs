@@ -60,11 +60,13 @@ def fake_server():
     srv.close()
 
 
+@pytest.mark.pysmurf
 def test_server_port():
     assert server_port(2) == 9006
     assert server_port('5') == 9015
 
 
+@pytest.mark.pysmurf
 def test_read_register_values(fake_server):
     assert read_register(fake_server.base_port, CONFIGURED_REG) is True
     assert read_register(fake_server.base_port, CONFIGURING_REG) is False
@@ -73,6 +75,7 @@ def test_read_register_values(fake_server):
         'path': CONFIGURING_REG, 'attr': 'get', 'args': [], 'kwargs': {}}
 
 
+@pytest.mark.pysmurf
 def test_read_register_unknown_node_and_error(fake_server):
     assert read_register(fake_server.base_port, 'AMCc.DoesNotExist') is None
     assert read_register(fake_server.base_port, 'AMCc.Broken') is None
@@ -90,12 +93,14 @@ def _dead_ports(n):
     return ports
 
 
+@pytest.mark.pysmurf
 def test_read_register_timeout():
     # nothing listens on this port; the reply must time out, not hang
     (port,) = _dead_ports(1)
     assert read_register(port, CONFIGURED_REG, timeout=0.2) is None
 
 
+@pytest.mark.pysmurf
 def test_read_registers_concurrent_timeouts():
     """Six unreachable slots, two registers each, cost one timeout."""
     requests = [(port, reg) for port in _dead_ports(6)
@@ -108,6 +113,7 @@ def test_read_registers_concurrent_timeouts():
     assert elapsed < 2 * timeout, f"took {elapsed:.2f}s for 12 requests"
 
 
+@pytest.mark.pysmurf
 def test_read_registers_mixed(fake_server):
     """Live and dead servers in one round: live replies arrive, dead are None."""
     (dead,) = _dead_ports(1)
@@ -126,6 +132,7 @@ def agent():
     return SmurfHammerAgent(mock_agent)
 
 
+@pytest.mark.pysmurf
 def test_monitor_one_pass(agent):
     """One monitor pass over configured, configuring and unreachable slots."""
     reads = {
