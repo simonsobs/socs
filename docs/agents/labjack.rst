@@ -6,8 +6,8 @@
 LabJack Agent
 =============
 
-.. image:: https://img.shields.io/badge/AI-free-green
-   :alt: Agent written without AI assistance
+.. image:: https://img.shields.io/badge/AI-assisted-orange
+   :alt: Agent written with AI assistance
 
 LabJacks are generic devices for interfacing with different sensors, providing
 analog and digital inputs and outputs. They are then commanded and queried over
@@ -57,6 +57,7 @@ available arguments::
            ['--function-file', 'labjack-functions.yaml'],
            ['--mode', 'acq'],
            ['--sampling-frequency', '700'],
+           ['--output-channels', ['EIO2', 'EIO4']],
            ]},
 
 You should assign your LabJack a static IP, you'll need to know that here.
@@ -162,11 +163,18 @@ on the `Modbus Map`_ page.
 .. _this page: https://labjack.com/support/software/applications/t-series/kipling/register-matrix/configuring-reading-thermocouple
 .. _Modbus Map: https://labjack.com/support/software/api/modbus/modbus-map
 
+Setting Outputs
+---------------
+``set_output`` and ``pulse_output`` drive the lines listed in
+``--output-channels``, e.g. to move a latching RF switch, and can be used
+while ``acq`` is running. When the LabJack is initialized each of these
+lines is made an output and set low, so it never goes high on the way.
+Don't also list them in ``--active-channels``: reading a digital line by
+name makes it an input again.
+
 Example Client
 --------------
-Since labjack functionality is currently limited to acquiring data, which can
-enabled on startup, users are likely to rarely need a client. This example
-shows the basic acquisition functionality:
+This example shows basic acquisition and pulsing an output:
 
 .. code-block:: python
 
@@ -185,6 +193,10 @@ shows the basic acquisition functionality:
     time.sleep(1)
     status, message, session = lj.acq.status()
     print(session["data"])
+
+    # Pulse an output high for 0.2 s (must be in --output-channels)
+    lj.pulse_output.start(channel='EIO4', duration=0.2)
+    lj.pulse_output.wait()
 
     # Stop acqusition
     lj.acq.stop()

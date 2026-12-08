@@ -1,3 +1,4 @@
+# Code developed with AI assistance.
 import argparse
 import csv
 import os
@@ -167,15 +168,20 @@ class LabJackAgent:
             'T7-all', 'T4-all', or list of channels in form ['AIN0', 'AIN1'].
         function_file (str): Path to file for unit conversion.
         sampling_frequency (float): Sampling rate in Hz.
+        output_channels (list): Registers the output tasks may write to,
+            e.g. ['EIO2', 'EIO4', 'DAC0']. Defaults to none.
 
     """
 
     def __init__(self, agent, ip_address, active_channels, function_file,
-                 sampling_frequency):
+                 sampling_frequency, output_channels=None):
         self.active = True
         self.agent = agent
         self.log = agent.log
         self.lock = TimeoutLock()
+        # So outputs can be set while acq holds self.lock.
+        self.output_lock = TimeoutLock()
+        self.output_channels = list(output_channels or [])
         self.ip_address = ip_address
         self.module = None
         self.ljf = LabJackFunctions()
@@ -269,6 +275,12 @@ class LabJackAgent:
                           "Serial number: %i, IP address: %s, Port: %i" %
                           (info[0], info[1], info[2],
                            ljm.numberToIP(info[3]), info[4]))
+
+            # Set every output line low before anything else uses it.
+            # Writing 0 to a digital line (e.g. 'EIO4') makes it an output
+            # and sets it low in the same write.
+            for ch in self.output_channels:
+                ljm.eWriteName(self.handle, ch, 0)
 
         session.add_message("Labjack initialized")
 
@@ -417,6 +429,63 @@ class LabJackAgent:
         else:
             return False, 'acq is not currently running'
 
+    def _check_output(self, channel):
+        """Return an error message if channel can't be driven, else None."""
+        if not self.initialized:
+            return "LabJack not initialized, run init_labjack first."
+        if channel not in self.output_channels:
+            return f"{channel!r} is not in --output-channels {self.output_channels}"
+        return None
+
+    @ocs_agent.param('channel', type=str)
+    @ocs_agent.param('value', type=float)
+    def set_output(self, session, params):
+        """set_output(channel, value)
+
+        **Task** - Set an output line to 1 (high) or 0 (low).
+
+        Parameters:
+            channel (str): One of ``--output-channels``, e.g. 'EIO4'.
+            value (float): 1 for high, 0 for low.
+        """
+        error = self._check_output(params['channel'])
+        if error:
+            return False, error
+        with self.output_lock.acquire_timeout(5, job='set_output') as acquired:
+            if not acquired:
+                return False, f"{self.output_lock.job} is running"
+            ljm.eWriteName(self.handle, params['channel'], params['value'])
+        session.data = {'channel': params['channel'], 'value': params['value']}
+        return True, f"Set {params['channel']} to {params['value']}"
+
+    @ocs_agent.param('channel', type=str)
+    @ocs_agent.param('duration', type=float, check=lambda x: 0 < x <= 1)
+    def pulse_output(self, session, params):
+        """pulse_output(channel, duration)
+
+        **Task** - Set an output line high for ``duration`` seconds, then
+        low, e.g. to move a latching RF switch. The line is set low even if
+        the pulse is interrupted.
+
+        Parameters:
+            channel (str): One of ``--output-channels``, e.g. 'EIO4'.
+            duration (float): Seconds the line stays high, at most 1 second.
+        """
+        channel = params['channel']
+        error = self._check_output(channel)
+        if error:
+            return False, error
+        with self.output_lock.acquire_timeout(5, job='pulse_output') as acquired:
+            if not acquired:
+                return False, f"{self.output_lock.job} is running"
+            try:
+                ljm.eWriteName(self.handle, channel, 1)
+                time.sleep(params['duration'])
+            finally:
+                ljm.eWriteName(self.handle, channel, 0)
+        session.data = {'channel': channel, 'duration': params['duration']}
+        return True, f"Pulsed {channel} for {params['duration']} s"
+
     def acq_reg(self, session, params=None):
         """acq_reg(sampling_frequency=2.5)
 
@@ -541,6 +610,10 @@ def make_parser(parser=None):
     pgroup.add_argument('--mode', default='acq',
                         choices=['idel', 'acq', 'acq_reg'], help=acq_txt)
 
+    pgroup.add_argument('--output-channels', default=[], nargs='+',
+                        help='Lines set_output and pulse_output may drive, '
+                             'e.g. ["EIO2", "EIO4"]. Set low at init.')
+
     return parser
 
 
@@ -570,11 +643,14 @@ def main(args=None):
                            ip_address=ip_address,
                            active_channels=active_channels,
                            function_file=function_file,
-                           sampling_frequency=sampling_frequency)
+                           sampling_frequency=sampling_frequency,
+                           output_channels=args.output_channels)
 
     agent.register_task('init_labjack',
                         sensors.init_labjack,
                         startup=init_params)
+    agent.register_task('set_output', sensors.set_output)
+    agent.register_task('pulse_output', sensors.pulse_output)
     agent.register_process('acq', sensors.acq, sensors._stop_acq)
     agent.register_process('acq_reg', sensors.acq_reg,
                            sensors._stop_acq)
