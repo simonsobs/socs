@@ -58,7 +58,7 @@ available arguments::
            ['--mode', 'acq'],
            ['--sampling-frequency', '700'],
            ['--output-channels', ['EIO2', 'EIO4']],
-           ['--output-idle-states', [0, 1]],           
+           ['--output-idle-states', [0, 1]],
            ]},
 
 You should assign your LabJack a static IP, you'll need to know that here.
