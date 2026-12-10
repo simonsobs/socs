@@ -1,14 +1,14 @@
 # core dependencies
 autobahn[serialization]
-ocs
+ocs>=0.10.0
 sqlalchemy>=1.4
 twisted
 
 # hardware communication
 pyserial
-pysnmp==4.4.12
+pysnmp
 pysmi
-pyasn1==0.4.8
+pyasn1
 
 # common dependencies - used by multiple agents
 numpy
@@ -20,9 +20,6 @@ tqdm
 soaculib @ git+https://github.com/simonsobs/soaculib.git@master
 so3g
 pixell
-
-# holography agent - python 3.8 only!
-# -r requirements/holography.txt
 
 # LabJack Agent
 numexpr
@@ -41,14 +38,15 @@ opencv-python
 pfeiffer-vacuum-protocol==0.4
 
 # pysmurf controller
-pyepics
-pysmurf @ git+https://github.com/slaclab/pysmurf.git@main
-sodetlib @ git+https://github.com/simonsobs/sodetlib.git@master
-# pin to just before 3.8 support dropped
-sotodlib @ git+https://github.com/simonsobs/sotodlib.git@5d613d5915b1716c401abecb5446088bce5fc1a4
+# sodetlib 0.7.0 introduces rogue 6 support
+sodetlib>=0.7
+sotodlib
 
 # timing master monitor
 pyepics
+
+# smurf hammer (also needs sodetlib, above)
+pyzmq
 
 # xy_stage
 xy_stage_control @ git+https://github.com/kmharrington/xy_stage_control.git@main

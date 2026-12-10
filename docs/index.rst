@@ -42,6 +42,7 @@ API Reference        Full API documentation for core parts of the SOCS library.
     agents/cryomech_cpa
     agents/devantech_dS378
     agents/fts_agent
+    agents/fls
     agents/generator
     agents/galil_axis
     agents/hi6200
@@ -53,8 +54,6 @@ API Reference        Full API documentation for core parts of the SOCS library.
     agents/hwp_pid
     agents/hwp_pmx
     agents/hwp_supervisor_agent
-    agents/holo_fpga
-    agents/holo_synth
     agents/ibootbar
     agents/ifm_sbn246_flowmeter
     agents/kikusui_pcr500ma
@@ -77,6 +76,7 @@ API Reference        Full API documentation for core parts of the SOCS library.
     agents/rtsp_camera
     agents/scpi_psu
     agents/smurf_crate_monitor
+    agents/smurf_hammer
     agents/smurf_timing_card
     agents/srs_cg635
     agents/stimulator_encoder

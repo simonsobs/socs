@@ -21,6 +21,7 @@ TURNAROUNDS_ENUM = {
     'standard': 0,
     'standard_gen': 1,
     'three_leg': 2,
+    'two_leg': 3,
 }
 
 
@@ -102,6 +103,126 @@ def get_track_points_text(tpl, timestamp_offset=None, with_group_flag=False,
     if with_group_flag:
         all_lines = [(p.group_flag, line) for p, line in zip(tpl, all_lines)]
     return all_lines
+
+
+class PointProvider:
+    """Wraps a generator that yields lists of points, but then
+    provides them one by one via the pop method, and can tell the
+    caller when the source is empty.
+
+    """
+
+    def __init__(self, gen):
+        self._gen = gen
+        self._stash = []
+        self._last_yielded_points = []  # Keep a queue of the last 2 yielded points.
+
+    def __len__(self):
+        return len(self._stash)
+
+    def is_empty(self):
+        self._request(1)
+        return len(self._stash) == 0
+
+    def _request(self, n):
+        while self._gen is not None and len(self._stash) < n:
+            try:
+                self._stash.extend(next(self._gen))
+            except StopIteration:
+                self._gen = None
+
+    def pop(self):
+        self._request(1)
+        if len(self._stash):
+            while len(self._last_yielded_points) >= 2:
+                # Ensure we only ever have 2 points or less in the last yielded points.
+                self._last_yielded_points.pop(0)
+
+            self._last_yielded_points.append(self._stash[0])
+            return self._stash.pop(0)
+
+        return None
+
+    def abort(self):
+        """
+        Nuclear option to clear stash and gen immediately.
+        """
+
+        self._gen = None
+        self._stash = []
+
+    def stop(self, free_form, stop_accel=0.5):
+        """
+        Stop point gen gracefully by clearing stash + gen and
+        setting the last point's velocities to 0.
+
+        If free_form, then a graceful free_form stop is generated using
+        the timestamp, az, and az_vel of the final point. Else we
+        just generate a point with az_vel=0 and el_vel=0 one second in the future
+        and let the ACU stop itself accordingly.
+
+        args:
+            free_form (bool): Arg tracking if the scan is a done with free_form=True.
+            stop_accel (float): The azimuth acceleration to use to generate the stop.
+              Defaults to 0.5 deg/s^2. Only applicable if free_form=True.
+        """
+
+        self.abort()
+
+        if not len(self._last_yielded_points):
+            return  # Platform was never in motion because we never yielded a point!
+
+        final_point = self._last_yielded_points[-1]
+
+        # If we're in a free_form stop, we have to generate a gentle stop for the platform.
+        # If the ACU doesn't have a track to follow to az_vel = 0 it will throw a az summary fault.
+        if free_form:
+            # For the stop, stop_time = v0 / max_acceleration
+            v0 = final_point.az_vel
+
+            # Ensure we always generate at least 5 stop points.
+            # Otherwise if v0 is very small we can generate as little as one point.
+            # Attempting to generate only one point will silently break the _gen_trajectory
+            # function in turnarounds.py and produce unintended results.
+            stoptime = max(0.5, abs(v0) / stop_accel)
+
+            # We need to generate a smooth stop based from the last point uploaded.
+            # Grab the data from the final point to form a smooth stop from it.
+            final_timestamp = final_point.timestamp
+            final_az = final_point.az
+            final_el = final_point.el
+            final_az_vel = final_point.az_vel
+            final_az_flag = final_point.az_flag
+            final_el_flag = final_point.el_flag
+
+            # Calculate the final stop acceleration to make the stop smooth in case we stop in a turnaround.
+            if len(self._last_yielded_points) == 1:
+                final_az_accel = 0  # We only have one point, just assume 0 az acceleration.
+
+            else:
+                dt = self._last_yielded_points[1].timestamp - self._last_yielded_points[0].timestamp
+                dv = self._last_yielded_points[1].az_vel - self._last_yielded_points[0].az_vel
+                final_az_accel = dv / dt  # Calculate the final acceleration given the last two points.
+
+            # Generate the final point track of the free_form stop
+            stop_point_track = turnarounds.gen_free_form_stop(t0=final_timestamp, a0=final_az_accel, v0=final_az_vel,
+                                                              az0=final_az, el0=final_el, stoptime=stoptime,
+                                                              az_flag=final_az_flag, el_flag=final_el_flag)
+
+            self._stash.extend(stop_point_track)
+
+        # If we're not in a free_form scan, we can make one final point with az_vel = 0 and el_vel = 0.
+        # To replicate the "end of planned track" stop, we make a point that's one second into the future.
+        # We have to move the final point az using the final point az_vel.
+        # The ACU does not like if we use the same azimuth as the final point and will throw faults if we try.
+        else:
+            # final_point.timestamp += 1  # This second mimics the default step_time of generate_constant_velocity_scan
+            # final_point.az += final_point.az_vel
+            # final_point.az_vel = 0
+            # final_point.el_vel = 0
+            # self._stash = [final_point]
+
+            pass  # Actually, for now, do nothing for not free_form scans! The ACU can handle it!
 
 
 def from_file(filename, fmt=None):
@@ -350,9 +471,12 @@ def generate_constant_velocity_scan(az_endpoint1, az_endpoint2, az_speed,
             scan endpoints in time.  This can be used to better track
             celestial sources in targeted scans.
         turnaround_method (str): The method used for generating turnaround.
-            Default ('standard') generates the baseline minimal jerk trajectory.
+            (Default) 'standard' generates the baseline minimal jerk trajectory.
+            'standard_gen' generates a list of track_points throughout the turnaround
+            to mimic the standard acu turnaround.
             'three_leg' generates a three-leg turnaround which attempts to
             minimize the acceleration at the midpoint of the turnaround.
+            'two_leg' generates a "three_leg" turnaround with second_leg_time = 0.
 
     Yields:
         points (list): a list of TrackPoint objects.  Raises
@@ -538,7 +662,7 @@ def generate_type3_scan(az_endpoint1, az_endpoint2, az_speed,
                         az_start='mid_inc',
                         az_first_pos=None,
                         az_drift=None,
-                        turnaround_method='three_leg'):
+                        turnaround_method='two_leg'):
     """Python generator to produce times, azimuth and elevation positions,
     azimuth and elevation velocities, azimuth and elevation flags for
     arbitrarily long type 3 scan.
@@ -583,6 +707,13 @@ def generate_type3_scan(az_endpoint1, az_endpoint2, az_speed,
         az_drift (float): The rate (deg / s) at which to shift the
             scan endpoints in time.  This can be used to better track
             celestial sources in targeted scans.
+        turnaround_method (str): The method used for generating turnaround.
+            'standard' is unusable with type3 scans!
+            'standard_gen' generates a list of track_points throughout the turnaround
+            to mimic the standard acu turnaround and is usable for type3 scans.
+            'three_leg' generates a three-leg turnaround which attempts to
+            minimize the acceleration at the midpoint of the turnaround.
+            (Default) 'two_leg' generates a "three_leg" turnaround with second_leg_time = 0.
 
     Yields:
         points (list): a list of TrackPoint objects.  Raises
@@ -714,7 +845,6 @@ def generate_type3_scan(az_endpoint1, az_endpoint2, az_speed,
                                                                   turntime=tt[1],
                                                                   az_flag=az_flag, el_flag=el_flag,
                                                                   step_time=step_time,
-                                                                  second_leg_time=0.,
                                                                   point_group_batch=point_group_batch)
                     point_queue.extend(turnaround_track)
 
@@ -749,7 +879,6 @@ def generate_type3_scan(az_endpoint1, az_endpoint2, az_speed,
                                                                   turntime=tt[1],
                                                                   az_flag=az_flag, el_flag=el_flag,
                                                                   step_time=step_time,
-                                                                  second_leg_time=0.,
                                                                   point_group_batch=point_group_batch)
                     point_queue.extend(turnaround_track)
 
@@ -799,7 +928,7 @@ def generate_type2_scan(az_endpoint1, az_endpoint2, az_speed,
                         az_start='mid_inc',
                         az_first_pos=None,
                         az_drift=None,
-                        turnaround_method='three_leg'):
+                        turnaround_method='two_leg'):
     """Python generator to produce times, azimuth and elevation positions,
     azimuth and elevation velocities, azimuth and elevation flags for
     arbitrarily long type 2 scan.
@@ -841,6 +970,13 @@ def generate_type2_scan(az_endpoint1, az_endpoint2, az_speed,
         az_drift (float): The rate (deg / s) at which to shift the
             scan endpoints in time.  This can be used to better track
             celestial sources in targeted scans.
+        turnaround_method (str): The method used for generating turnaround.
+            'standard' is unusable with type2 scans!
+            'standard_gen' generates a list of track_points throughout the turnaround
+            to mimic the standard acu turnaround and is usable for type2 scans.
+            'three_leg' generates a three-leg turnaround which attempts to
+            minimize the acceleration at the midpoint of the turnaround.
+            'two_leg' (Default) generates a "three_leg" turnaround with second_leg_time = 0.
 
     Yields:
         points (list): a list of TrackPoint objects.  Raises
@@ -861,6 +997,111 @@ def generate_type2_scan(az_endpoint1, az_endpoint2, az_speed,
                                az_first_pos=az_first_pos,
                                az_drift=az_drift,
                                turnaround_method=turnaround_method)
+
+
+def generate_sin_el_nod(az, el_endpoint1, el_endpoint2,
+                        el_freq=.15,
+                        num_nods=None,
+                        start_time=None,
+                        wait_to_start=10.,
+                        step_time=0.05):
+    """Python generator to produce times, azimuth and elevation positions,
+    azimuth and elevation velocities, azimuth and elevation flags for
+    arbitrarily long sin el nods.
+
+    Parameters:
+        az (float): azimuth position to do the sin el nod. Azimuth position
+            stays constant throughout the sin el nod.
+        el_endpoint1 (float): elevation endpoint for the el nod start.
+        el_endpoint2 (float): second elevation endpoint of the scan.
+            Can be greater than el_endpoint1 for a positive el nod or
+            less than el_endpoint2 for a negative el nod.
+        el_freq(float): frequency of the elevation nods in Hz. Defaults to 0.15.
+        num_nods (int or None): if not None, limits the points
+          returned to the specified number of el nods (one nod is one full sine wave).
+        start_time (float or None): a ctime at which to start the scan.
+            Default is None, which is interpreted as starting now +
+            wait_to_start.
+        wait_to_start (float): number of seconds to wait between
+            start_time and when the scan actually starts. Default is 10 seconds.
+        step_time (float): suggested time between points on the constant-velocity
+            parts of the motion. Actual value will be computed to fit evenly into
+            a single nod period. Default value is 0.05 seconds, and that's also
+            the minimum accepted value.
+
+    Yields:
+        points (list): a list of TrackPoint objects.  Raises
+          StopIteration once exit condition, if defined, is met.
+
+    """
+
+    MIN_STEP_TIME = 0.05  # in seconds.
+    MIN_POINTS_PER_NOD = 16
+    # Get el throw.
+    el_throw = (el_endpoint2 - el_endpoint1) / 2
+    el_cent = (el_endpoint1 + el_endpoint2) / 2.
+
+    if start_time is None:
+        t0 = time.time() + wait_to_start
+    else:
+        t0 = start_time
+
+    t = 0
+    el = el_endpoint1
+
+    # Ensure the step_time isn't too low.
+    if step_time < MIN_STEP_TIME:
+        step_time = MIN_STEP_TIME
+
+    nod_period = 1. / el_freq
+    points_per_nod = round(nod_period / step_time)
+
+    # Tweak points per nod to the closest multiple of 4.
+    # For clean sine/cos waves.
+    points_per_nod = round(points_per_nod / 4) * 4
+
+    # Ensure we have the minumum number of points
+    if points_per_nod < MIN_POINTS_PER_NOD:
+        points_per_nod = MIN_POINTS_PER_NOD
+
+    step_time = nod_period / points_per_nod  # Divide nod into points_per_nod points.
+
+    def check_completed_nods():
+        return num_nods is None or num_completed_nods < num_nods
+
+    def get_el(_t):
+        return (el_cent - el_throw * np.cos(_t * el_freq * 2 * np.pi),
+                el_throw * el_freq * 2 * np.pi * np.sin(_t * el_freq * 2 * np.pi))
+
+    # Set up templates for the ts, els, and el_vels for each nod.
+    # Each nod is identical in el and el_vel,
+    # we just need to update the times as we complete nods.
+    template_nod_ts = step_time * np.arange(points_per_nod)
+    template_nod_els, template_nod_el_vels = get_el(template_nod_ts)
+
+    # Upload full nods until we've completed num_nods.
+    num_completed_nods = 0
+    while check_completed_nods():
+        # Create a point_block for the entire nod using our templates.
+        point_block = [TrackPoint(timestamp=nod_t + t + t0,
+                                  az=az, el=el, az_vel=0, el_vel=el_vel,
+                                  az_flag=0, el_flag=1, group_flag=1)
+                       for nod_t, el, el_vel in
+                       zip(template_nod_ts, template_nod_els, template_nod_el_vels)]
+
+        # Set the group flag of the last point to 0 so the entire nod gets uploaded at once.
+        point_block[-1].group_flag = 0
+
+        # Update the time.
+        t += 1. / el_freq
+        yield point_block
+
+        num_completed_nods += 1
+
+    # Yield one final point with 0 velocities.
+    yield [TrackPoint(timestamp=t + t0,
+                      az=az, el=el, az_vel=0, el_vel=0,
+                      az_flag=0, el_flag=1, group_flag=0)]
 
 
 def plan_scan(az_end1, az_end2, el, v_az=1, a_az=1, az_start=None,

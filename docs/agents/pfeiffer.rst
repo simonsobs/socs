@@ -7,6 +7,9 @@
 Pfeiffer TPG 366 Agent
 ======================
 
+.. image:: https://img.shields.io/badge/AI-free-green
+   :alt: Agent written without AI assistance
+
 The Pfeiffer TPG 366 Controller is a six channel pressure gauge monitor. The
 Pfeiffer agent communicates with the Controller module, and reads out
 pressure readingss from the six different channels.
@@ -79,3 +82,9 @@ Below is an example client to start data acquisition::
     If ``['--mode', 'acq']`` is specified in the ocs configuration file,
     acquisition will begin automatically upon agent startup, so there may be no
     need to run this client.
+
+Supporting APIs
+---------------
+
+.. autoclass:: socs.agents.pfeiffer_tpg366.drivers.TPG366
+    :members:

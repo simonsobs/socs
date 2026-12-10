@@ -7,7 +7,6 @@ from enum import Enum
 import numpy as np
 import ocs
 import soaculib as aculib
-import soaculib.status_keys as status_keys
 import twisted.web.client as tclient
 import yaml
 from autobahn.twisted.util import sleep as dsleep
@@ -20,7 +19,7 @@ from twisted.internet.defer import DeferredList, inlineCallbacks
 
 from socs.agents.acu import avoidance
 from socs.agents.acu import drivers as sh
-from socs.agents.acu import exercisor, hvac, hwp_iface
+from socs.agents.acu import exercisor, hvac, hwp_iface, status_keys
 
 #: The number of free ProgramTrack positions, when stack is empty.
 FULL_STACK = 10000
@@ -33,12 +32,14 @@ INIT_DEFAULT_SCAN_PARAMS = {
         'az_accel': 1,
         'el_freq': .15,
         'turnaround_method': 'standard',
+        'el_mode': None,
     },
     'satp': {
         'az_speed': 1,
         'az_accel': 1,
         'el_freq': 0,
         'turnaround_method': 'standard',
+        'el_mode': None,
     },
 }
 
@@ -119,13 +120,20 @@ MONITOR_STRUCTURE = [
     ('ACU_emergency', 'ACU_emergency', None, None),
     ('ACU_corotator', 'corotator', None, None),
     ('ACU_shutter', 'shutter', None, None),
-    ('ACU_tilt', 'tilt_slow', 'changed', 0.5),
+
+    # Deprecated: tilt_slow and tilt_fast. Removed after soaculib 0.4.3
+    ('ACU_tilt_old', 'tilt_slow', 'changed', 0.5),
     (None, 'tilt_fast', None, None),
+
+    # New tiltmeter dataset.
+    ('ACU_tilt', 'tiltmeter', 'tick', None),
+
     ('ACU_sun_avoidance', 'sun_avoidance', None, 1.),
     ('ACU_corrections', 'corrections', None, 10.),
     ('ACU_hvac_data', 'hvac_data', None, 10.),
     ('ACU_hvac_ctrl', 'hvac_ctrl', None, None),
     ('ACU_hvac_faults', 'hvac_faults', None, None),
+    ('ACU_power_dist', 'power_distribution', None, 10),
 ]
 
 
@@ -200,6 +208,7 @@ class ACUAgent:
             'shutter': _dsets.get('shutter_dataset'),
             'pointing': _dsets.get('pointing_dataset'),
             'hvac': _dsets.get('hvac_dataset'),
+            'power_dist': _dsets.get('power_dist_dataset'),
         }
         for k, v in self.datasets.items():
             if v is not None:
@@ -273,6 +282,12 @@ class ACUAgent:
             self.hwp_rules.enabled = False
         startup_monitor_hwp = (startup and self.hwp_rules.configured)
 
+        # HVAC Manager
+        self.hvm = None
+
+        # Power Distribution field names (alias -> status key)
+        self.power_dist_aliases = self.acu_config.get('power_distribution_aliases')
+
         # Exercise plan.
         self.exercise_plan = self.acu_config.get('exercise_plan')
 
@@ -285,7 +300,7 @@ class ACUAgent:
         tclient._HTTP11ClientFactory.noisy = False
 
         self.acu_control = aculib.AcuControl(
-            acu_config, backend=RetwistedHttpBackend(persistent=False))
+            acu_config, backend=RetwistedHttpBackend(persistent=True))
         self.acu_read = aculib.AcuControl(
             acu_config, backend=TwistedHttpBackend(persistent=True), readonly=True)
 
@@ -344,6 +359,11 @@ class ACUAgent:
                                startup=startup_monitor_hwp)
         agent.register_process('generate_scan',
                                self.generate_scan,
+                               self._simple_process_stop,
+                               blocking=False,
+                               startup=False)
+        agent.register_process('generate_el_nod',
+                               self.generate_el_nod,
                                self._simple_process_stop,
                                blocking=False,
                                startup=False)
@@ -450,6 +470,14 @@ class ACUAgent:
                                 self.set_shutter,
                                 blocking=False,
                                 aborter=self._simple_task_abort)
+        if self.datasets['hvac']:
+            agent.register_task('set_hvac',
+                                self.set_hvac,
+                                blocking=False)
+        if self.datasets['power_dist']:
+            agent.register_task('set_power',
+                                self.set_power,
+                                blocking=False)
         agent.register_task('update_hwp',
                             self.update_hwp,
                             blocking=False)
@@ -554,6 +582,11 @@ class ACUAgent:
               "Booster EL Housing on": false,
               ...
             },
+            "PowerDistribution": {
+              "Lights 42 Process Space": false,
+              "Lights 44 Electronic Space": false,
+              ...
+            },
             "StatusResponseRate": 19.237531827325963,
             "PlatformType": "satp",
             "IgnoredAxes": [],
@@ -562,6 +595,18 @@ class ACUAgent:
                 180,
                 40
               ]
+            },
+            "PowerDistributionAliases": {
+               "Smurf Crates": {
+                 "Smurf Crate 1": "Q2009 DAPS 4",
+                 "Smurf Crate 2": "Q2011 DAPS 6",
+                 ...
+               },
+               "Lights": {
+                 "Lights Main": "Main Lighting",
+                 "Lights Process": "Lights 42 Process Space",
+                 ...
+               },
             },
             "DefaultScanParams": {
               "az_speed": 2.0,
@@ -590,6 +635,7 @@ class ACUAgent:
                         'StatusResponseRate': 0.,
                         'IgnoredAxes': self.ignore_axes,
                         'NamedPositions': self.named_positions,
+                        'PowerDistributionAliases': self.power_dist_aliases,
                         'connected': False}
         not_data_keys = list(session.data.keys())
 
@@ -698,6 +744,7 @@ class ACUAgent:
                     ('shutter', 'StatusShutter'),
                     ('pointing', 'CmdPointingCorrection'),
                     ('hvac', 'Hvac'),
+                    ('power_dist', 'PowerDistribution'),
             ]:
                 if self.datasets[short]:
                     output[collection] = (
@@ -710,7 +757,7 @@ class ACUAgent:
         session.data.update((yield _get_status()))
         qual_pacer = Pacemaker(.1)
 
-        hvm = hvac.HvacManager()
+        self.hvm = hvac.HvacManager()
 
         last_resp_rate = None
         data_blocks = {}
@@ -776,13 +823,13 @@ class ACUAgent:
                 if k in not_data_keys:
                     continue
 
-                if k == 'Hvac' and len(v) > 0 and (hvm.grouped_fields is None):
+                if k == 'Hvac' and len(v) > 0 and (self.hvm.grouped_fields is None):
                     # Runs when first HVAC data are received. These
                     # fields aren't listed explicitly in soaculib so
                     # they're analyzed here.
-                    hvm.parse_fields(v)
-                    assert len(hvm.grouped_fields['unclassified']) == 0
-                    self.status_field_map.update(hvm.get_block_info())
+                    self.hvm.parse_fields(v)
+                    assert len(self.hvm.grouped_fields['unclassified']) == 0
+                    self.status_field_map.update(self.hvm.get_block_info())
 
                 for (key, value) in v.items():
                     try:
@@ -909,7 +956,7 @@ class ACUAgent:
                 new_blocks[block_name] = {
                     'timestamp': self.data['status']['summary']['ctime'],
                     'block_name': block_name,
-                    'data': self.data['status'][data_key],
+                    'data': {} | self.data['status'][data_key],
                 }
 
             # Only keep blocks that have changed or have new data.
@@ -1288,7 +1335,7 @@ class ACUAgent:
         # (SATP), but in "cold" cases where siren needs to sound, this
         # can be as long as 12 seconds.  For the LAT, can take an
         # extra couple seconds if there were faults to clear.
-        MAX_STARTUP_TIME = 15.
+        MAX_STARTUP_TIME = 20.
 
         # How long does it take to sound the warning horn?  It takes
         # 10 seconds.  Don't wait longer than this.
@@ -1298,6 +1345,12 @@ class ACUAgent:
         # brakes released, except in case that warning horn is
         # sounding?  3 seconds should be enough.
         WARNING_HORN_DETECT = 3.
+
+        # How long after mode change should we wait before signaling
+        # to caller that we have passed the "init" stage?  Without
+        # this check, we can get charged double warning horn penalty
+        # for 2-axis moves on LAT.
+        MIN_INIT_PHASE = 1.
 
         # Velocity to assume when computing maximum time a move should
         # take (to bail out in unforeseen circumstances).  There are
@@ -1484,6 +1537,11 @@ class ACUAgent:
                     elif time_since_start > WARNING_HORN_DETECT and not warning_horn:
                         warning_horn = True
                         self.log.info('Warning horn is probably sounding.')
+                    elif state_feedback['state'] == 'init' and time_since_start > MIN_INIT_PHASE:
+                        # This is to prevent az and el warning horns
+                        # from each incurring a 10s delay...
+                        state_feedback['state'] = 'wait'
+
                 elif still and motion_expected:
                     self.log.error(f'Motion did not start within {MAX_STARTUP_TIME:.1f} s.')
                     state = state.FAIL
@@ -1603,10 +1661,10 @@ class ACUAgent:
 
     @ocs_agent.param('az', type=float, default=None)
     @ocs_agent.param('el', type=float, default=None)
-    @ocs_agent.param('end_stop', default=False, type=bool)
+    @ocs_agent.param('end_stop', default=True, type=bool)
     @inlineCallbacks
     def go_to(self, session, params):
-        """go_to(az, el, end_stop=False)
+        """go_to(az, el, end_stop=True)
 
         **Task** - Move the telescope to a particular point (azimuth,
         elevation) in Preset mode. When motion has ended and the telescope
@@ -1687,16 +1745,16 @@ class ACUAgent:
         return all_ok, msg
 
     @ocs_agent.param('target', type=float)
-    @ocs_agent.param('end_stop', default=False, type=bool)
+    @ocs_agent.param('end_stop', default=True, type=bool)
     @inlineCallbacks
     def set_boresight(self, session, params):
-        """set_boresight(target, end_stop=False)
+        """set_boresight(target, end_stop=True)
 
         **Task** - Move the telescope to a particular third-axis angle.
 
         Parameters:
             target (float): destination angle for boresight rotation
-            end_stop (bool): put axes in Stop mode after motion
+            end_stop (bool): put axis in Stop mode after motion
 
         """
         with self.boresight_lock.acquire_timeout(0, job='set_boresight') as acquired:
@@ -1796,9 +1854,11 @@ class ACUAgent:
     @ocs_agent.param('az_speed', type=float, default=None)
     @ocs_agent.param('az_accel', type=float, default=None)
     @ocs_agent.param('el_freq', type=float, default=None)
+    @ocs_agent.param('el_mode', choices=['stop', 'preset', 'programtrack', ''],
+                     default=None)
     @ocs_agent.param('turnaround_method', type=str, default=None,
                      choices=[None, 'standard', 'standard_gen',
-                              'three_leg'])
+                              'three_leg', 'two_leg'])
     @ocs_agent.param('reset', default=False, type=bool)
     @inlineCallbacks
     def set_scan_params(self, session, params):
@@ -1813,15 +1873,22 @@ class ACUAgent:
             acceleration at turn-around.
           el_freq (float, optional): The frequency of elevation nods in
             type 3 scans.
+          el_mode (str, optional): If not null, the elevation axis
+            will be put in this mode after the initial position seek
+            (but before scan begins).  This can be used to do type 1/2
+            scans with el axis held in Stop mode.  The special value
+            of '' will revert el_mode to the default (None).
           reset (bool, optional): If True, reset all params to default
             values before applying any updates passed explicitly here.
 
         """
         if params['reset']:
             self.scan_params.update(self.default_scan_params)
-        for k in ['az_speed', 'az_accel', 'el_freq', 'turnaround_method']:
+        for k in ['az_speed', 'az_accel', 'el_freq', 'turnaround_method', 'el_mode']:
             if params[k] is not None:
                 self.scan_params[k] = params[k]
+        if params['el_mode'] == '':
+            self.scan_params['el_mode'] = None
         self.log.info('Updated default scan params to {sp}', sp=self.scan_params)
         yield
         return True, 'Done'
@@ -2014,12 +2081,17 @@ class ACUAgent:
 
         point_gen = line_batcher(ff_scan, t_shift)
 
+        if params['azonly']:
+            track_axes = ['az']
+        else:
+            track_axes = ['az', 'el']
+
         ok, err = yield self._run_track(
             session,
             point_gen,
             step_time=ff_scan.step_time,
             free_form=ff_scan.free_form,
-            azonly=params['azonly'])
+            track_axes=track_axes)
         return ok, err
 
     @ocs_agent.param('az_endpoint1', type=float)
@@ -2030,6 +2102,8 @@ class ACUAgent:
     @ocs_agent.param('el_endpoint2', type=float, default=None)
     @ocs_agent.param('el_speed', type=float, default=0.)
     @ocs_agent.param('el_freq', type=float, default=None)
+    @ocs_agent.param('el_mode', choices=['stop', 'preset', 'programtrack'],
+                     default=None)
     @ocs_agent.param('num_scans', type=float, default=None)
     @ocs_agent.param('start_time', type=float, default=None)
     @ocs_agent.param('wait_to_start', type=float, default=None)
@@ -2038,12 +2112,11 @@ class ACUAgent:
                      choices=['end', 'mid', 'az_endpoint1', 'az_endpoint2',
                               'mid_inc', 'mid_dec'])
     @ocs_agent.param('az_drift', type=float, default=None)
-    @ocs_agent.param('az_only', type=bool, default=True)
     @ocs_agent.param('scan_type', default=1, choices=[1, 2, 3])
     @ocs_agent.param('az_vel_ref', type=float, default=None)
     @ocs_agent.param('turnaround_method', default=None,
                      choices=[None, 'standard', 'standard_gen',
-                              'three_leg'])
+                              'three_leg', 'two_leg'])
     @ocs_agent.param('scan_upload_length', type=float, default=None)
     @ocs_agent.param('type', default=None, choices=[1, 2, 3])
     @inlineCallbacks
@@ -2052,9 +2125,10 @@ class ACUAgent:
                          az_speed=None, az_accel=None, \
                          el_endpoint1=None, el_endpoint2=None, \
                          el_speed=None, el_freq=None, \
+                         el_mode=None, \
                          num_scans=None, start_time=None, \
                          wait_to_start=None, step_time=None, \
-                         az_start='end', az_drift=None, az_only=True, \
+                         az_start='end', az_drift=None, \
                          scan_type=1, az_vel_ref=None, \
                          turnaround_method=None, \
                          scan_upload_length=None)
@@ -2073,7 +2147,14 @@ class ACUAgent:
                 track.
             el_endpoint2 (float): this is ignored.
             el_speed (float): this is ignored.
-            el_freq(float): frequency of the elevation nods for scan_type=3.
+            el_freq (float): frequency of the elevation nods for
+                scan_type=3.
+            el_mode (str): By default, the elevation axis mode for
+                type 1 and 2 scans will be left in Preset after the
+                initial move.  To force it instead into Stop mode,
+                pass "stop" (case-sensitive) here.  ("preset" and
+                "programtrack" are also accepted, and will result in
+                that mode being set prior to launching the track.)
             num_scans (int or None): if not None, limits the scan to
                 the specified number of constant velocity legs. The
                 process will exit without error once that has
@@ -2101,9 +2182,6 @@ class ACUAgent:
                 in deg/s.  The scan extrema will move accordingly.  This
                 can be used to better follow compact sources as they
                 rise or set through the focal plane.
-            az_only (bool): if True (the default), then only the
-                Azimuth axis is put in ProgramTrack mode, and the El axis
-                is put in Stop mode.
             scan_type (int): What type of scan to use. Only 1, 2, 3 are valid.
                 Type 1 is a constant elevation scan.
                 Type 2 includes a variation in az speed that scales as sin(az).
@@ -2112,8 +2190,12 @@ class ACUAgent:
                 If None then the average of the endpoints is used.
             turnaround_method (str): The method used for generating turnaround.
                 Default (None) generates the baseline minimal jerk trajectory.
+                'standard' uses the acu standard turnaround generation (same as None).
+                'standard_gen' generates a track_point list of points that mimics
+                the acu standard turnaround generation for use in type2/type3 scans.
                 'three_leg' generates a three-leg turnaround which attempts to
                 minimize the acceleration at the midpoint of the turnaround.
+                'two_leg' generates a three-leg turnaround with second_leg_time = 0.
             scan_upload_length (float): number of seconds for each set
                 of uploaded points. If this is not specified, the
                 track manager will try to use as short a time as is
@@ -2152,6 +2234,7 @@ class ACUAgent:
         az_accel = params['az_accel']
         el_freq = params['el_freq']
         turnaround_method = params['turnaround_method']
+        el_mode = params['el_mode']
         if az_speed is None:
             az_speed = self.scan_params['az_speed']
         if az_accel is None:
@@ -2163,6 +2246,8 @@ class ACUAgent:
             if params['scan_type'] in [2, 3] and turnaround_method == 'standard':
                 turnaround_method = 'standard_gen'
                 self.log.info('Setting turnaround_method="standard_gen" for type2/3 scan.')
+        if el_mode is None:
+            el_mode = self.scan_params['el_mode']  # ... which may also be None.
 
         # Check if the turnaround method is usable for the called scan type.
         # This should never happen with the above turnaround_method setting.
@@ -2199,7 +2284,6 @@ class ACUAgent:
             return False, "Current elevation (%.4f) is well outside limits." % _untweaked_el
         init_el = el_endpoint1
 
-        azonly = params.get('az_only', True)
         scan_upload_len = params.get('scan_upload_length')
         scan_params = {k: params.get(k) for k in [
             'num_scans', 'num_batches', 'start_time',
@@ -2280,9 +2364,19 @@ class ACUAgent:
             if not ok:
                 return False, f'Start position seek failed with message: {msg}'
 
+        # Force elevation axis to stop mode?
+        if el_mode:
+            for k in ['Stop', 'Preset', 'ProgramTrack']:
+                if el_mode.lower() == k.lower():
+                    yield self._set_modes(el=k)
+                    break
+            else:
+                return False, f'User requested invalid el_mode={el_mode}'
+
         # Prepare the point generator.
         free_form = False
         if params['scan_type'] == 1:
+            track_axes = ['az']
             if turnaround_method != 'standard':
                 free_form = True
 
@@ -2297,6 +2391,7 @@ class ACUAgent:
                                                    **scan_params)
         elif params['scan_type'] == 2:
             free_form = True
+            track_axes = ['az']
             g = sh.generate_type2_scan(az_endpoint1=az_endpoint1,
                                        az_endpoint2=az_endpoint2,
                                        az_speed=az_speed, acc=az_accel,
@@ -2307,7 +2402,7 @@ class ACUAgent:
                                        **scan_params)
         elif params['scan_type'] == 3:
             free_form = True
-            azonly = False
+            track_axes = ['az', 'el']
             g = sh.generate_type3_scan(az_endpoint1=az_endpoint1,
                                        az_endpoint2=az_endpoint2,
                                        az_speed=az_speed, acc=az_accel,
@@ -2336,6 +2431,157 @@ class ACUAgent:
             'el_freq': el_freq,
             'type': params['scan_type'],
             'turnaround_type': sh.TURNAROUNDS_ENUM[turnaround_method],
+            'track_axes': ','.join(track_axes),
+        })
+
+        self.agent.publish_to_feed('scan_params',
+                                   {'timestamp': time.time(),
+                                    'block_name': 'info',
+                                    'data': scan_params_bundle})
+
+        ret_val = (yield self._run_track(
+            session=session, point_gen=g, step_time=step_time, stop_accel=az_accel,
+            track_axes=track_axes, point_batch_count=point_batch_count,
+            free_form=free_form, unabort_failure=(params['scan_type'] in [2, 3])))
+
+        self.agent.publish_to_feed('scan_params',
+                                   {'timestamp': time.time(),
+                                    'block_name': 'exit',
+                                    'data': {'session_id': session.session_id,
+                                             'event': 2}})
+        return ret_val
+
+    @ocs_agent.param('el_depth', type=float)
+    @ocs_agent.param('el_freq', type=float, default=None)
+    @ocs_agent.param('num_nods', type=int, default=None)
+    @ocs_agent.param('start_time', type=float, default=None)
+    @ocs_agent.param('step_time', type=float, default=0.1)
+    @inlineCallbacks
+    def generate_el_nod(self, session, params):
+        """generate_el_nod(el_depth, el_freq=None, num_nods=None, \
+                           start_time=None, step_time=0.1)
+
+        **Process** - Scan generator. Generates sinusoidal elevation nods
+        at the current azimuth and elevation of the platform. Nods are generated
+        with frequency equal to el_freq and amplitude equal to el_depth.
+        For a given el_depth, the platform will nod from the current elevation to
+        current elevation + el_depth.
+
+        This function publishes scan_params to the feed with scan_type = 4 .
+
+        Parameters:
+            el_depth (float): The number of degrees from the current
+                el to nod to. Can be negative.
+                Positive el_depth nods upwards, downwards for negative el_depth.
+            el_freq (float or None): frequency of the elevation nods.
+                If None, scan_params['el_freq'] is used.
+            num_nods (int or None): if not None, limits the nods to
+                the specified number of sinusoidal nods. The
+                process will exit without error once that has
+                completed.
+            start_time (float or None): a unix timestamp giving the
+                time at which the scan should begin.  The default is
+                None, which means the scan will start immediately.
+            step_time (float): time, in seconds, between points on the
+                constant-velocity parts of the motion.  The default is
+                0.1 seconds.
+
+        Notes:
+          Note that all parameters are optional except for
+          el_depth. If only the el_depth is passed, the Process will nod with that
+          depth and the el_freq specified in the scan_params (if it is specified)
+          indefinitely (until Process .stop method is called).
+          The azimuth axis held in Stop while the elevation nods are executed.
+
+        """
+        init_time = time.time()  # for params feed.
+
+        if self._get_sun_policy('motion_blocked'):
+            return False, "Motion blocked; Sun avoidance in progress."
+
+        self.log.info('User scan params: {params}', params=params)
+
+        az = self.data['status']['summary']['Azimuth_current_position']
+        el = self.data['status']['summary']['Elevation_current_position']
+
+        el_depth = params['el_depth']
+
+        el_endpoint1 = el
+        el_endpoint2 = el + el_depth
+
+        # Params with defaults configured ...
+        el_freq = params['el_freq']
+        if el_freq is None:
+            el_freq = self.scan_params['el_freq']
+
+        if abs(el_depth) < 0.1:
+            raise ValueError("El depth amplitude must be greater than 0.1 for el nod!")
+
+        if el_freq < 0.001:
+            raise ValueError("El freq must be greater than 0.001 Hz for el nod!")
+
+        # If requested el is just outside acceptable range, tweak it in.
+        _f, _ = self._get_limit_func('elevation')
+        el_endpoint1, _untweaked_el = _f(el_endpoint1), el_endpoint1
+        if abs(el_endpoint1 - _untweaked_el) > 0.1:
+            return False, "Current elevation (%.4f) is well outside limits." % _untweaked_el
+
+        scan_params = {k: params.get(k) for k in [
+            'num_nods', 'start_time', 'step_time']
+            if params.get(k) is not None}
+        step_time = 0.1 if 'step_time' not in scan_params.keys() else scan_params['step_time']
+
+        self.log.info('The scan_params: {scan_params}', scan_params=scan_params)
+
+        ok, msg = self._check_nod_sunsafe(az, el_endpoint1, el_endpoint2)
+        if ok:
+            self.log.info('Sun safety check: {msg}', msg=msg)
+        else:
+            self.log.error('Sun safety check fails: {msg}', msg=msg)
+            return False, 'Scan is not Sun Safe.'
+
+        # Clear faults.
+        self.log.info('Clearing faults to prepare for motion.')
+        yield self.acu_control.clear_faults()
+        yield dsleep(1)
+
+        # Verify we're good to move
+        ok, msg = yield self._check_ready_motion(session)
+        if not ok:
+            return False, msg
+
+        # Also validate the scan generally -- need to be movable in el.
+        hwp_safe, msg = yield self._check_hwpsafe(el_endpoint1, el_endpoint2, axes=['el'])
+        if not hwp_safe:
+            msg = f'El-nod not permitted: {msg}'
+            self.log.info(msg)
+            return False, msg
+
+        # Prepare the point generator.
+        free_form = True
+        track_axes = ['el']
+        g = sh.generate_sin_el_nod(az=az, el_endpoint1=el_endpoint1,
+                                   el_endpoint2=el_endpoint2,
+                                   el_freq=el_freq,
+                                   **scan_params)
+
+        scan_params_bundle = {'session_id': session.session_id,
+                              'schema': 1,
+                              'event': 1,
+                              'init_time': init_time,
+                              }
+
+        scan_params_bundle.update({
+            'az1': az,
+            'az2': az,
+            'az_vel': 0,
+            'az_accel': 0,
+            'el1': el_endpoint1,
+            'el2': el_endpoint2,
+            'el_freq': el_freq,
+            'type': 4,
+            'turnaround_type': 0,
+            'track_axes': ','.join(track_axes),
         })
 
         self.agent.publish_to_feed('scan_params',
@@ -2345,7 +2591,7 @@ class ACUAgent:
 
         ret_val = (yield self._run_track(
             session=session, point_gen=g, step_time=step_time,
-            azonly=azonly, point_batch_count=point_batch_count, free_form=free_form, unabort_failure=(params['scan_type'] in [2, 3])))
+            track_axes=track_axes, free_form=free_form, unabort_failure=True))
 
         self.agent.publish_to_feed('scan_params',
                                    {'timestamp': time.time(),
@@ -2355,7 +2601,7 @@ class ACUAgent:
         return ret_val
 
     @inlineCallbacks
-    def _run_track(self, session, point_gen, step_time, azonly=False,
+    def _run_track(self, session, point_gen, step_time, stop_accel=0.5, track_axes=['az'],
                    point_batch_count=None, free_form=False, unabort_failure=False):
         """Run a ProgramTrack track scan, with points provided by a
         generator.
@@ -2367,7 +2613,13 @@ class ACUAgent:
             This is used to guarantee that points are uploaded
             sufficiently in advance for the servo unit to process
             them.
-          azonly: set to True to leave the el axis locked.
+          stop_accel: float acceleration value used to generate the
+            stop PointTrack for the scan. If _run_track is called from
+            generate_scan, stop_accel is equal to the az_accel for the
+            scan. By default the stop will be generated with stop_accel=0.5.
+          track_axes: list of strings indicating which axes ('az',
+            'el') should be put in ProgramTrack mode.  Axes not
+            included here will not have their mode changed.
           point_batch_count: number of points to include in batch
             uploads.  This parameter can be used to increase the value
             beyond the minimum set internally based on step_time.
@@ -2390,22 +2642,13 @@ class ACUAgent:
         # more than that to allow for rounding when we are setting the
         # refill threshold.
         MIN_STACK_POP = 6  # points
+        MAX_ALLOWABLE_FREE_POSITIONS = FULL_STACK - MIN_STACK_POP
 
         # Minimum amount of time (seconds), in advance, to populate
         # the trajectory.  In cases where step_time is short, this
         # creates a longer track window to survive agent outages.
         # (The cost is that stopping a scan may take a little longer.)
         MIN_STACK_ADVANCE_TIME = 3.
-
-        # Minimum nuber of points to keep in the stack.
-        _pbc = max(MIN_STACK_POP, MIN_STACK_ADVANCE_TIME / step_time)
-        if point_batch_count is None or _pbc > point_batch_count:
-            point_batch_count = _pbc
-
-        STACK_REFILL_THRESHOLD = \
-            FULL_STACK - point_batch_count - LOOP_STEP / step_time
-        STACK_TARGET = \
-            FULL_STACK - point_batch_count * 2 - LOOP_STEP / step_time
 
         # Special error bits to watch here
         PTRACK_FAULT_KEYS = [
@@ -2442,10 +2685,10 @@ class ACUAgent:
                 if _d > 0:
                     yield dsleep(_d)
 
-            if azonly:
-                yield self._set_modes(az='ProgramTrack')
-            else:
-                yield self._set_modes(az='ProgramTrack', el='ProgramTrack')
+            if track_axes is not None and len(track_axes) > 0:
+                assert ([_ax in ['az', 'el'] for _ax in track_axes])
+                mode_args = {_ax: 'ProgramTrack' for _ax in track_axes}
+                yield self._set_modes(**mode_args)
 
             yield dsleep(0.1)
 
@@ -2458,14 +2701,15 @@ class ACUAgent:
             #   a few seconds and clear the stack.
             mode = 'go'
 
-            lines = []
+            point_prov = sh.PointProvider(point_gen)
             last_mode = None
             last_upload_az = None
             start_time = time.time()
-            got_progtrack = False
+            got_progtrack = {ax: False for ax in track_axes}
             faults = {}
             got_points_in = False
             first_upload_time = None
+            last_uploaded_timestamp = 0
             wait_stop_timeout = None
 
             prog_track_err = False
@@ -2483,10 +2727,10 @@ class ACUAgent:
                 # points but ACU is quietly dumping them because the
                 # vel is too high.
                 got_points_in = got_points_in \
-                    or (got_progtrack and free_positions < FULL_STACK)
+                    or (any(got_progtrack.values()) and free_positions < FULL_STACK)
 
                 if last_mode != mode:
-                    self.log.info(f'scan mode={mode}, line_buffer={len(lines)}, track_free={free_positions}')
+                    self.log.info(f'scan mode={mode}, line_buffer={len(point_prov)}, track_free={free_positions}')
                     last_mode = mode
 
                 for k in PTRACK_FAULT_KEYS:
@@ -2495,64 +2739,70 @@ class ACUAgent:
                         faults[k] = True
 
                 if mode != 'abort':
-                    # Reasons we might decide to abort ...
-                    if current_modes['Az'] == 'ProgramTrack':
-                        got_progtrack = True
-                    else:
-                        if got_progtrack:
-                            self.log.warn('Unexpected exit from ProgramTrack mode!')
-                            if mode == 'stop':
-                                prog_track_err = True
-                            mode = 'abort'
-                        elif now - start_time > MAX_PROGTRACK_SET_TIME:
-                            self.log.warn('Failed to set ProgramTrack mode in a timely fashion.')
-                            mode = 'abort'
+                    # Reasons we might decide to abort or stop ...
+
+                    # First we'll check that each axis we expect to be in ProgramTrack mode,
+                    # is indeed still in ProgramTrack mode.
+                    for ax in track_axes:
+                        if current_modes[ax.capitalize()] == 'ProgramTrack':
+                            got_progtrack[ax] = True
+                        else:
+                            if got_progtrack[ax]:
+                                self.log.warn(f'Unexpected exit from ProgramTrack mode on {ax} axis!')
+                                if mode == 'stop':
+                                    prog_track_err = True
+                                mode = 'abort'
+                            elif now - start_time > MAX_PROGTRACK_SET_TIME:
+                                self.log.warn(f'Failed to set ProgramTrack mode in a timely fashion on {ax} axis.')
+                                mode = 'abort'
+
+                    # If we've attempted to upload points does the ACU actually have them?
                     if not got_points_in and (first_upload_time is not None) \
                        and (now - first_upload_time > 10):
                         self.log.warn('ACU seems to be dumping our track. Vel too high?')
                         mode = 'abort'
+
+                    # Have we left Remote mode?
                     if current_modes['Remote'] == 0:
                         self.log.warn('ACU no longer in remote mode!')
                         mode = 'abort'
+
+                    # Have we requested a stop?
                     if session.status == 'stopping' and mode not in ['stop', 'abort']:
                         mode = 'stop'
                         stop_message = 'User-requested stop.'
-                        lines = []
+                        point_prov.stop(free_form, stop_accel)
 
                 if mode == 'abort':
-                    lines = []
+                    point_prov.abort()
 
                 # Is it time to upload more lines?
-                if free_positions >= STACK_REFILL_THRESHOLD:
-                    new_line_target = max(int(free_positions - STACK_TARGET), 1)
+                # This happens when the current time of uploaded points is less
+                # than the MIN_STACK_ADVANCE_TIME.
+                # (Meaning we have less than the minimum time worth of points uploaded).
+                # Or if the total number of free positions is higher than the MAX_ALLOWABLE_FREE_POSITIONS.
+                # (Meaning we haven't uploaded at least the minimum number of points)
+                if ((last_uploaded_timestamp - time.time()) <= MIN_STACK_ADVANCE_TIME) \
+                   or (free_positions > MAX_ALLOWABLE_FREE_POSITIONS):
 
-                    # Make sure that you get one more line than you
-                    # need (len(lines) > new_line_target), so that
-                    # after "grabbing the minimum batch", below, there
-                    # is still >= 1 line left.  The lines-is-empty
-                    # check is used to decide we're done.
-                    while mode == 'go' and (len(lines) <= new_line_target or lines[-1].group_flag != 0):
-                        try:
-                            lines.extend(next(point_gen))
-                        except StopIteration:
-                            mode = 'stop'
-                            stop_message = 'Stop due to end of the planned track.'
+                    upload_lines = []
+                    # Grab points from point_prov until our last point is at least
+                    # 2 * MIN_STACK_ADVANCE_TIME seconds from now.
+                    # If that isn't enough points to have MIN_STACK_POP_TIME amount of points uploaded,
+                    # Keep grabbing points until we have enough.
+                    while not point_prov.is_empty() and (len(upload_lines) == 0
+                                                         or upload_lines[-1].timestamp - time.time() < (2 * MIN_STACK_ADVANCE_TIME)
+                                                         or (free_positions - len(upload_lines) > MAX_ALLOWABLE_FREE_POSITIONS)):
 
-                        if len(lines) > FULL_STACK / 2:
-                            # This is used to raise an error and
-                            # abort; but it is more likely to occur in
-                            # the case where bad group_flag handling,
-                            # above, is messing things up.  So we just
-                            # break out and let some points get
-                            # processed.
-                            break
-
-                    # Grab the minimum batch
-                    upload_lines, lines = lines[:new_line_target], lines[new_line_target:]
+                        upload_lines.append(point_prov.pop())
 
                     # If the last line has a "group" flag, keep transferring lines.
-                    while len(lines) and len(upload_lines) and upload_lines[-1].group_flag != 0:
-                        upload_lines.append(lines.pop(0))
+                    while not point_prov.is_empty() and len(upload_lines) and upload_lines[-1].group_flag != 0:
+                        upload_lines.append(point_prov.pop())
+
+                    if point_prov.is_empty() and mode == 'go':
+                        mode = 'stop'
+                        stop_message = 'Stop due to end of the planned track.'
 
                     if len(upload_lines):
                         # Discard the group flag and upload all.
@@ -2575,7 +2825,10 @@ class ACUAgent:
                             first_upload_time = time.time()
                         last_upload_az = upload_lines[-1].az
 
-                if len(lines) == 0 and free_positions >= FULL_STACK - 1:
+                        # Track the timestamp of the current upload.
+                        last_uploaded_timestamp = upload_lines[-1].timestamp
+
+                if point_prov.is_empty() and free_positions >= FULL_STACK - 1:
                     if mode == 'stop':
                         if wait_stop_timeout is None:
                             self.log.info('Stack is empty; waiting for settling...')
@@ -3133,6 +3386,30 @@ class ACUAgent:
 
         return safe, msg
 
+    def _check_nod_sunsafe(self, az, el1, el2):
+        """This will return True if active avoidance is disabled.  If active
+        avoidance is enabled, then it will only return true if the
+        planned El-nod seems to currently be sun-safe.
+
+        """
+        if not self._get_sun_policy('sunsafe_moves'):
+            return True, 'Sun-safety checking is not enabled.'
+
+        if not self._get_sun_policy('map_valid'):
+            return False, 'Sun Safety Map not computed or stale; run the monitor_sun process.'
+
+        n = max(2, int(np.ceil((abs(el2 - el1)) / 1.)))
+        els = np.linspace(el1, el2, n)
+
+        info = self.sun.check_trajectory(els * 0 + az, els)
+        safe = info['sun_time'] >= self.sun_params['policy']['min_sun_time']
+        if safe:
+            msg = 'El-nod is safe for %.1f hours' % (info['sun_time'] / 3600)
+        else:
+            msg = 'El-nod will be unsafe in %.1f hours' % (info['sun_time'] / 3600)
+
+        return safe, msg
+
     def _get_sunsafe_moves(self, target_az, target_el):
         """Given a target position, find a Sun-safe way to get there.  This
         will either be a direct move, or else an ordered slew in az
@@ -3518,6 +3795,143 @@ class ACUAgent:
             return False, message
 
         return False, 'Aborted in state {state}'
+
+    @ocs_agent.param('targets')
+    @ocs_agent.param('values')
+    @inlineCallbacks
+    def set_hvac(self, session, params):
+        """set_hvac(targets, values)
+
+        **Task** Set HVAC control parameters.
+
+        Args:
+          targets: a list of targets.
+          values: a list of values (or a single value, which will be broadcast).
+
+        Here are examples of target names:
+        - "Fan Yoke Traverse A Electronic Space"
+        - "Booster Yoke Traverse M Servo Space"
+        - "Heater" (to turn heater on/off)
+        - "Temperature Yoke Traverse" (the heater setpoint)
+
+        If a value matches "on" or "off", then it will be treated as a
+        request to turn the device on or off.  Otherwise, the value
+        will be interpreted as a "setpoint" specification (i.e. a fan
+        speed (%), or a thermostat temperature (degrees C).
+
+        """
+        error_count = 0
+        sup_targets = params['targets']
+        sup_values = params['values']
+        if not isinstance(sup_values, list):
+            sup_values = [sup_values] * len(sup_targets)
+        if len(sup_values) != len(sup_targets):
+            return False, 'Number of values not compatible with number of targets.'
+
+        # Expand any broadcast targets to specific targets.
+        tvs = []
+        for st, sv in zip(sup_targets, sup_values):
+            for broadcast_targets, group_key in [
+                    (['fans', 'fan'], 'fan_on'),
+                    (['boosters', 'booster'], 'booster_on'),
+                    (['heaters', 'heater'], 'heater_on'),
+            ]:
+                if st.lower() in broadcast_targets:
+                    self.log.info(f'Expanding target "{st}".')
+                    for t in self.hvm.grouped_fields[group_key]:
+                        tvs.append((t.cmd_base, sv))
+                    break
+            else:
+                tvs.append((st, sv))
+
+        # Construct the commands
+        cmds = []
+        for t, v in tvs:
+            c = self.hvm.get_command(t, v)
+            if c.get('error'):
+                self.log.warn(c['error'])
+                error_count += 1
+            else:
+                cmds.append(c)
+
+        # Execute the commands.
+        for c in cmds:
+            msg = f'Issuing: {c["command"]}' + (
+                '' if c.get('parameter') is None else
+                f' with parameter {c["parameter"]}')
+            self.log.info(msg)
+            result = (yield self.acu_control.Command(**c))
+            self.log.info(f'result: {result}')
+            # error check ...
+            yield dsleep(0.2)
+
+        if error_count > 0:
+            return False, "Some requests not processed."
+        return True, "All requests processed successfully."
+
+    @ocs_agent.param('targets')
+    @ocs_agent.param('values')
+    @inlineCallbacks
+    def set_power(self, session, params):
+        """set_power(targets, values)
+
+        **Task** Set Power Distribution (breakers).
+
+        Args:
+          targets: a list of targets.
+          values: a list of values (or a single value, which will be broadcast).
+
+        The targets can be drawn from the ACU internal names, e.g.:
+
+            - "Q2011 DAPS 6"
+            - "Main Lighting"
+
+        Or from aliases defined in the agent config, e.g.:
+
+            - "Smurf Crate 2"
+            - "Lights Main"
+
+        Values must either "on" or "off".
+
+        """
+        error_count = 0
+        sup_targets = params['targets']
+        sup_values = params['values']
+        if not isinstance(sup_values, list):
+            sup_values = [sup_values] * len(sup_targets)
+        if len(sup_values) != len(sup_targets):
+            return False, 'Number of values not compatible with number of targets.'
+
+        # Convert any aliaes to ACU names.
+        tvs = []
+        for st, sv in zip(sup_targets, sup_values):
+            assert sv.lower() in ['on', 'off']
+            for _, submap in self.power_dist_aliases.items():
+                if st in submap:
+                    tvs.append((submap[st], sv))
+                    break
+            else:
+                tvs.append((st, sv))
+
+        # Construct the commands
+        cmds = [{'identifier': 'Datasets.PowerDistribution',
+                'command': f'Switch {v} {t}'}
+                for t, v in tvs]
+
+        # Execute the commands.
+        for c in cmds:
+            msg = f'Issuing: {c["command"]}' + (
+                '' if c.get('parameter') is None else
+                f' with parameter {c["parameter"]}')
+            self.log.info(msg)
+            result = (yield self.acu_control.Command(**c))
+            self.log.info(f'result: {result}')
+            # error check ...
+            yield dsleep(0.2)
+
+        if error_count > 0:
+            return False, "Some requests not processed / not successful."
+        return True, "All requests processed successfully."
 
     @ocs_agent.param('starting_index', type=int, default=0)
     def exercise(self, session, params):

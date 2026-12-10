@@ -6,6 +6,9 @@
 Pysmurf Controller
 ====================
 
+.. image:: https://img.shields.io/badge/AI-free-green
+   :alt: Agent written without AI assistance
+
 The Pysmurf Controller OCS agent provides an interface to run pysmurf and
 sodetlib control scripts on the smurf-server through an OCS client.
 
@@ -21,7 +24,6 @@ Dependencies
 
 The pysmurf controller requires the following packages:
 
-    - `pysmurf <https://github.com/slaclab/pysmurf>`_
     - `sodetlib <https://github.com/simonsobs/sodetlib>`_
     - `sotodlib <https://github.com/simonsobs/sotodlib>`_
 
@@ -29,7 +31,6 @@ These can be installed via pip:
 
 .. code-block:: bash
 
-    $ python -m pip install 'pysmurf @ git+https://github.com/slaclab/pysmurf.git@main'
     $ python -m pip install 'sodetlib @ git+https://github.com/simonsobs/sodetlib.git@master'
     $ python -m pip install 'sotodlib @ git+https://github.com/simonsobs/sotodlib.git@master'
 
@@ -83,8 +84,6 @@ named ``ocs-pysmurf-monitor`` might look something like::
             - SMURFPUB_UDP_HOST=ocs-pysmurf-monitor
             - DISPLAY
             - OCS_CONFIG_DIR=/config
-            - EPICS_CA_ADDR_LIST=127.255.255.255
-            - EPICS_CA_MAX_ARRAY_BYTES=80000000
             - SLOT=2
         volumes:
             - ${OCS_CONFIG_DIR}:/config

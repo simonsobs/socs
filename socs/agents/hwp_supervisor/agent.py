@@ -552,7 +552,9 @@ class HWPState:
                 ups_oid = k.split('_')[1]
                 break
         else:
-            raise ValueError('Could not find upsOutputSource OID')
+            for k in ups_keymap:
+                setattr(self, k, None)
+            return
 
         for k, f in ups_keymap.items():
             setattr(self, k, data[f'{f[0]}_{ups_oid}'][f[1]])
@@ -808,21 +810,47 @@ class ControlState:
     class Brake:
         """
         Configure the PID and PMX agents to actively brake the HWP
+
+        Attributes
+        -----------
+        freq_tol : float
+            Tolerance of frequency to consider hwp is stopped
+        freq_tol_duration : float
+            Duration in seconds that the frequency must be within the tolerance
+        brake_voltage: float
+            Voltage to use when braking the HWP
+        max_brake_duration : float
+            Maximum duration of time to brake in seconds
         """
         freq_tol: float
         freq_tol_duration: float
         brake_voltage: float
+        max_brake_duration: float
 
     @dataclass
     class WaitForBrake:
         """
         Waits until the HWP has slowed before shutting off PMX
 
+        Attributes
+        -----------
+        freq_tol : float
+            Tolerance of frequency to consider hwp is stopped.
+        freq_tol_duration : float
+            Duration in seconds that the frequency must be within the tolerance
         min_freq : float
             Frequency (Hz) below which the PMX should be shut off.
+            Defaults to 0.5.
+        max_duration : float
+            Maximum duration of time to brake in seconds
+        start_time : float
+            Time that the state was entered
         """
-        min_freq: float
-        prev_freq: float = None
+        freq_tol: float
+        freq_tol_duration: float
+        min_freq: float = 0.5
+        max_duration: Optional[float] = None
+        start_time: float = field(default_factory=time.time)
 
     @dataclass
     class PmxOff:
@@ -915,6 +943,28 @@ class ControlState:
                     "Must be in ['iboot', 'synaccess']"
                 )
 
+    @dataclass
+    class PowerCycleGripper:
+        """
+        Power Cycle Gripper electronics.
+
+        Attributes
+        -----------
+        driver_power_agent_type: Literal['iboot, synaccess']
+            Type of agent used for controlling the gripper power
+        outlets: List[int]
+            List of outlets to power cycle in this order
+        """
+        gripper_power_agent_type: Literal['iboot, synaccess']
+        outlets: List[int]
+
+        def __post_init__(self):
+            if self.gripper_power_agent_type not in ['iboot', 'synaccess']:
+                raise ValueError(
+                    f"Invalid gripper_power_agent_type: {self.gripper_power_agent_type}. "
+                    "Must be in ['iboot', 'synaccess']"
+                )
+
     completed_states = (Done, Error, Abort, Idle)
 
 
@@ -981,6 +1031,30 @@ class ControlAction:
             time.sleep(dt)
 
 
+def ensure_spin_stop(hwp_state: HWPState, log: txaio.ILogger) -> Generator[None, None, None]:
+    """
+    Check HWP is stopped. This will check hwp_pid parameters.
+
+    Args
+    ------
+    hwp_state : HWPState
+        HWP state object.
+    log: logger
+        Log object
+    """
+    now = time.time()
+    hwp_state.update_spin_state()
+
+    if hwp_state.is_spinning is None:
+        tdiff = now - hwp_state.pid_last_updated
+        raise RuntimeError(f"HWP PID state has not been updated in {tdiff} sec")
+
+    if hwp_state.is_spinning:
+        raise RuntimeError("HWP is spinning. Rotation safety check is failed.")
+
+    log.info("Rotation safety checks have passed")
+
+
 @contextmanager
 def ensure_grip_safety(hwp_state: HWPState, log: txaio.ILogger) -> Generator[None, None, None]:
     """
@@ -993,8 +1067,8 @@ def ensure_grip_safety(hwp_state: HWPState, log: txaio.ILogger) -> Generator[Non
     hwp_state : HWPState
         HWP state object. In addition to reading ACU state vars, this will
         set the `request_block_ACU_motion` flag if `use_acu_blocking` is set.
-    timeout: float
-        Timeout for waiting for the ACU blockout before an error will be raised.
+    log: logger
+        Log object
     """
     now = time.time()
 
@@ -1325,15 +1399,24 @@ class ControlStateMachine:
 
                 time.sleep(10)
                 self.action.set_state(ControlState.WaitForBrake(
-                    min_freq=0.5,
-                    prev_freq=hwp_state.enc_freq,
+                    freq_tol=state.freq_tol,
+                    freq_tol_duration=state.freq_tol_duration,
+                    max_duration=state.max_brake_duration,
                 ))
 
             elif isinstance(state, ControlState.WaitForBrake):
-                f0 = query_pid_state()['current_freq']
+                f0 = query_pid_state().get('current_freq', 999)
                 time.sleep(5)
-                f1 = query_pid_state()['current_freq']
-                if f0 < 0.5 or (f1 > f0):
+                f1 = query_pid_state().get('current_freq', f0)
+
+                stop_mode = False
+                if state.max_duration is not None:
+                    if time.time() - state.start_time > state.max_duration:
+                        stop_mode = True
+                        self.log.info("Duration of WaitForBrake has exceeded "
+                                      f"max duration of {state.max_duration} seconds.")
+
+                if stop_mode or (f0 < state.min_freq) or (f1 > f0):
                     self.log.info("Turning off PMX and putting PCU in stop mode")
                     self.run_and_validate(clients.pmx.set_off)
                     self.run_and_validate(
@@ -1342,8 +1425,8 @@ class ControlStateMachine:
                     )
                     self.action.set_state(ControlState.WaitForTargetFreq(
                         target_freq=0,
-                        freq_tol=0.05,
-                        freq_tol_duration=30,
+                        freq_tol=state.freq_tol,
+                        freq_tol_duration=state.freq_tol_duration,
                     ))
                     return
 
@@ -1384,8 +1467,27 @@ class ControlStateMachine:
                         kw = {'outlet': outlet, 'on': outlet_state}
                     self.run_and_validate(clients.driver_iboot.set_outlet, kwargs=kw)
 
+                ensure_spin_stop(hwp_state, self.log)
                 for outlet in state.outlets:
                     set_outlet_state(outlet, False)
+                self.action.set_state(ControlState.Done(success=True))
+                return
+
+            elif isinstance(state, ControlState.PowerCycleGripper):
+                def set_outlet_state(outlet: int, outlet_state: bool):
+                    if state.gripper_power_agent_type == 'iboot':
+                        kw = {'outlet': outlet, 'state': 'on' if outlet_state else 'off'}
+                    else:
+                        kw = {'outlet': outlet, 'on': outlet_state}
+                    self.run_and_validate(clients.gripper_iboot.set_outlet, kwargs=kw)
+
+                ensure_spin_stop(hwp_state, self.log)
+                for outlet in state.outlets:
+                    set_outlet_state(outlet, False)
+                    time.sleep(2)
+                for outlet in state.outlets:
+                    set_outlet_state(outlet, True)
+                    time.sleep(2)
                 self.action.set_state(ControlState.Done(success=True))
                 return
 
@@ -1396,19 +1498,35 @@ class ControlStateMachine:
         finally:
             self.lock.release()
 
-    def request_new_action(self, state):
+    def request_new_action(self, state, abort=False):
         """
         Requests that a new action is started with a given state.
-        If an action is already in progress, it will be aborted.
+        If an action is already in progress, it will be aborted only if
+        `abort` is True. Otherwise the request is rejected and None
+        is returned.
+
+        Returns
+        ---------
+        action : ControlAction or None
+            HWP control action object
+        err_msg : str
+            error message
+
         """
         with self.lock:
             if not self.action.completed:
-                self.action.set_state(ControlState.Abort())
+                if not abort:
+                    requested = state.__class__.__name__
+                    cur_state_type = self.action.cur_state_info.state_type
+                    err_msg = f"{requested} is rejected as {cur_state_type} is in progress."
+                    return None, err_msg
+                else:
+                    self.action.set_state(ControlState.Abort())
             if len(self.action_history) > self.max_action_history_count:
                 self.action_history.pop(0)
             self.action = ControlAction(state)
             self.action_history.append(self.action)
-            return self.action
+            return self.action, 'no error'
 
 
 class HWPSupervisor:
@@ -1460,6 +1578,24 @@ class HWPSupervisor:
         self.driver_iboot_outlets = args.driver_iboot_outlets
         self.driver_power_cycle_twice = args.driver_power_cycle_twice
         self.driver_power_cycle_wait_time = args.driver_power_cycle_wait_time
+        self.gripper_power_agent_type = args.gripper_power_agent_type
+        self.gripper_iboot_outlets = args.gripper_iboot_outlets
+
+        self.spin_up_freq_tol = args.spin_up_freq_tol
+        self.spin_up_freq_tol_duration = args.spin_up_freq_tol_duration
+        self.spin_down_freq_tol = args.spin_down_freq_tol
+        self.spin_down_freq_tol_duration = args.spin_down_freq_tol_duration
+        self.brake_freq_tol = args.brake_freq_tol
+        self.brake_freq_tol_duration = args.brake_freq_tol_duration
+        self.brake_voltage = args.brake_voltage
+        self.max_brake_duration = args.max_brake_duration
+
+        self.shutdown_no_data_timeout = args.shutdown_no_data_timeout
+        self.shutdown_delay = args.shutdown_delay
+        self.shutdown_mode = False
+        self.shutdown_enabled = not args.disable_shutdown
+
+        self.agent.register_feed('actions', record=True)
 
     def _get_hwp_clients(self):
         def get_client(id):
@@ -1590,10 +1726,13 @@ class HWPSupervisor:
                 'actions': {
                     'pmx': 'ok'  # 'ok', 'stop', or 'no_data'
                     'gripper': 'ok'  # 'ok', 'stop', or 'no_data'
+                    'shutdown_mode': False,
+                    'shutdown_enabled': True,
                 }}
         """
         pm = Pacemaker(1. / self.sleep_time)
         test_mode = params.get('test_mode', False)
+        last_okay_time = time.time()
 
         session.data = {
             'timestamp': time.time(),
@@ -1602,6 +1741,8 @@ class HWPSupervisor:
             'actions': {
                 'pmx': 'no_data',
                 'gripper': 'no_data',
+                'shutdown_mode': self.shutdown_mode,
+                'shutdown_enabled': self.shutdown_enabled,
             }
         }
 
@@ -1617,7 +1758,37 @@ class HWPSupervisor:
             session.data['actions'] = {
                 'pmx': self.hwp_state.pmx_action,
                 'gripper': self.hwp_state.gripper_action,
+                'shutdown_mode': self.shutdown_mode,
+                'shutdown_enabled': self.shutdown_enabled,
             }
+
+            action = self.hwp_state.pmx_action
+            if action == 'ok':
+                last_okay_time = time.time()
+            elif self.shutdown_enabled and action == 'no_data' \
+                    and self.shutdown_no_data_timeout >= 0:
+                if (time.time() - last_okay_time) > \
+                        self.shutdown_no_data_timeout + self.shutdown_delay:
+                    if not self.shutdown_mode:
+                        self.agent.start('disable_driver_board', params={})
+                        self.shutdown_mode = True
+            elif self.shutdown_enabled and action == 'stop':
+                if (time.time() - last_okay_time) > self.shutdown_delay:
+                    if not self.shutdown_mode:
+                        self.agent.start('disable_driver_board', params={})
+                        self.shutdown_mode = True
+
+            data = {
+                'timestamp': time.time(),
+                'block_name': 'actions',
+                'data': {
+                    'pmx_action': self.hwp_state.pmx_action,
+                    'gripper_action': self.hwp_state.gripper_action,
+                    'shutdown_mode': int(self.shutdown_mode),
+                    'shutdown_enabled': int(self.shutdown_enabled),
+                },
+            }
+            self.agent.publish_to_feed('actions', data)
 
             if test_mode:
                 break
@@ -1686,8 +1857,8 @@ class HWPSupervisor:
         return True, 'Stopping spin control process'
 
     @ocs_agent.param('target_freq', type=float)
-    @ocs_agent.param('freq_tol', type=float, default=0.05)
-    @ocs_agent.param('freq_tol_duration', type=float, default=10)
+    @ocs_agent.param('freq_tol', type=float, default=None)
+    @ocs_agent.param('freq_tol_duration', type=float, default=None)
     def pid_to_freq(self, session, params):
         """pid_to_freq(target_freq=2.0, freq_tol=0.05, freq_tol_duration=10)
 
@@ -1701,9 +1872,11 @@ class HWPSupervisor:
             looking at the cryostat from the sky.
         freq_tol : float
             Frequency threshold (Hz) for determining when the HWP is at the target frequency.
+            Defaults to ``spin_up_freq_tol`` from config.
         freq_tol_duration : float
             Duration (seconds) for which the HWP must be within ``freq_tol`` of the
             ``target_freq`` to be considered successful.
+            Defaults to ``spin_up_freq_tol_duration`` from config.
 
         Notes
         --------
@@ -1719,6 +1892,17 @@ class HWPSupervisor:
                 'success': True}
             }
         """
+        freq_tol = (
+            params["freq_tol"]
+            if params["freq_tol"] is not None
+            else self.spin_up_freq_tol
+        )
+        freq_tol_duration = (
+            params["freq_tol_duration"]
+            if params["freq_tol_duration"] is not None
+            else self.spin_up_freq_tol_duration
+        )
+
         if params['target_freq'] >= 0:
             d = '1' if self.forward_is_cw else '0'
         else:
@@ -1726,11 +1910,13 @@ class HWPSupervisor:
 
         state = ControlState.PIDToFreq(
             target_freq=np.abs(params['target_freq']),
-            freq_tol=params['freq_tol'],
-            freq_tol_duration=params['freq_tol_duration'],
+            freq_tol=freq_tol,
+            freq_tol_duration=freq_tol_duration,
             direction=d
         )
-        action = self.control_state_machine.request_new_action(state)
+        action, err_msg = self.control_state_machine.request_new_action(state)
+        if action is None:
+            return False, err_msg
         action.sleep_until_complete(session=session)
         return action.success, f"Completed with state: {action.cur_state_info.state}"
 
@@ -1772,15 +1958,18 @@ class HWPSupervisor:
             voltage=params['voltage'],
             direction=d
         )
-        action = self.control_state_machine.request_new_action(state)
+        action, err_msg = self.control_state_machine.request_new_action(state)
+        if action is None:
+            return False, err_msg
         action.sleep_until_complete(session=session)
         return action.success, f"Completed with state: {action.cur_state_info.state}"
 
-    @ocs_agent.param('freq_tol', type=float, default=0.05)
-    @ocs_agent.param('freq_tol_duration', type=float, default=10)
-    @ocs_agent.param('brake_voltage', type=float, default=10.)
+    @ocs_agent.param('freq_tol', type=float, default=None)
+    @ocs_agent.param('freq_tol_duration', type=float, default=None)
+    @ocs_agent.param('brake_voltage', type=float, default=None)
+    @ocs_agent.param('max_brake_duration', type=float, default=None)
     def brake(self, session, params):
-        """brake(freq_tol=0.05, freq_tol_duration=10, brake_voltage=10)
+        """brake(freq_tol=0.05, freq_tol_duration=10, brake_voltage=10, max_brake_duration=None)
 
         **Task** - Sets the control state to brake the HWP.
 
@@ -1788,11 +1977,17 @@ class HWPSupervisor:
         -------
         freq_tol : float
             Frequency tolerance (Hz) for determining when the HWP is at the target frequency.
+            Defaults to ``brake_freq_tol`` from config.
         freq_tol_duration : float
             Duration (seconds) for which the HWP must be within ``freq_tol`` of the
             ``target_freq`` to be considered successful.
+            Defaults to ``brake_freq_tol_duration`` from config.
         brake_voltage: float
             Voltage to use when braking the HWP.
+            Defaults to ``brake_voltage`` from config.
+        max_brake_duration: float
+            Maximum duration (sec) for braking the HWP.
+            Defaults to ``max_brake_duration`` from config.
 
         Notes
         --------
@@ -1808,18 +2003,42 @@ class HWPSupervisor:
                 'success': True}
             }
         """
-        state = ControlState.Brake(
-            freq_tol=params['freq_tol'],
-            freq_tol_duration=params['freq_tol_duration'],
-            brake_voltage=params['brake_voltage'],
+        freq_tol = (
+            params["freq_tol"]
+            if params["freq_tol"] is not None
+            else self.brake_freq_tol
         )
-        action = self.control_state_machine.request_new_action(state)
+        freq_tol_duration = (
+            params["freq_tol_duration"]
+            if params["freq_tol_duration"] is not None
+            else self.brake_freq_tol_duration
+        )
+        brake_voltage = (
+            params["brake_voltage"]
+            if params["brake_voltage"] is not None
+            else self.brake_voltage
+        )
+        max_brake_duration = (
+            params["max_brake_duration"]
+            if params["max_brake_duration"] is not None
+            else self.max_brake_duration
+        )
+
+        state = ControlState.Brake(
+            freq_tol=freq_tol,
+            freq_tol_duration=freq_tol_duration,
+            brake_voltage=brake_voltage,
+            max_brake_duration=max_brake_duration,
+        )
+        action, err_msg = self.control_state_machine.request_new_action(state)
+        if action is None:
+            return False, err_msg
         action.sleep_until_complete(session=session)
         return action.success, f"Completed with state: {action.cur_state_info.state}"
 
     @ocs_agent.param('wait_stop', type=bool, default=False)
-    @ocs_agent.param('freq_tol', type=float, default=0.05)
-    @ocs_agent.param('freq_tol_duration', type=float, default=30)
+    @ocs_agent.param('freq_tol', type=float, default=None)
+    @ocs_agent.param('freq_tol_duration', type=float, default=None)
     def pmx_off(self, session, params):
         """pmx_off(wait_stop=False, freq_tol=0.05, freq_tol_duration=30)
 
@@ -1831,8 +2050,10 @@ class HWPSupervisor:
             Whether to wait until hwp stops.
         freq_tol : float
             Tolerance of frequency to consider hwp is stopped.
+            Defaults to ``spin_down_freq_tol`` from config.
         freq_tol_duration : float
             Duration in seconds that the frequency must be within the tolerance
+            Defaults to ``spin_down_freq_tol_duration`` from config.
 
         Notes
         --------
@@ -1848,12 +2069,25 @@ class HWPSupervisor:
                 'success': True}
             }
         """
+        freq_tol = (
+            params["freq_tol"]
+            if params["freq_tol"] is not None
+            else self.spin_down_freq_tol
+        )
+        freq_tol_duration = (
+            params["freq_tol_duration"]
+            if params["freq_tol_duration"] is not None
+            else self.spin_down_freq_tol_duration
+        )
+
         state = ControlState.PmxOff(
             wait_stop=params['wait_stop'],
-            freq_tol=params['freq_tol'],
-            freq_tol_duration=params['freq_tol_duration'],
+            freq_tol=freq_tol,
+            freq_tol_duration=freq_tol_duration,
         )
-        action = self.control_state_machine.request_new_action(state)
+        action, err_msg = self.control_state_machine.request_new_action(state)
+        if action is None:
+            return False, err_msg
         action.sleep_until_complete(session=session)
         return action.success, f"Completed with state: {action.cur_state_info.state}"
 
@@ -1877,7 +2111,9 @@ class HWPSupervisor:
             }
         """
         state = ControlState.GripHWP()
-        action = self.control_state_machine.request_new_action(state)
+        action, err_msg = self.control_state_machine.request_new_action(state)
+        if action is None:
+            return False, err_msg
         action.sleep_until_complete(session=session)
         return action.success, f"Completed with state: {action.cur_state_info.state}"
 
@@ -1901,7 +2137,9 @@ class HWPSupervisor:
             }
         """
         state = ControlState.UngripHWP()
-        action = self.control_state_machine.request_new_action(state)
+        action, err_msg = self.control_state_machine.request_new_action(state)
+        if action is None:
+            return False, err_msg
         action.sleep_until_complete(session=session)
         return action.success, f"Completed with state: {action.cur_state_info.state}"
 
@@ -1925,7 +2163,9 @@ class HWPSupervisor:
             }
         """
         state = ControlState.Idle()
-        action = self.control_state_machine.request_new_action(state)
+        action, err_msg = self.control_state_machine.request_new_action(state, abort=True)
+        if action is None:
+            return False, err_msg
         session.data['action'] = action.encode()
         return True, "Set state to idle"
 
@@ -1955,7 +2195,9 @@ class HWPSupervisor:
             'cycle_wait_time': self.driver_power_cycle_wait_time,
         }
         state = ControlState.EnableDriverBoard(**kw)
-        action = self.control_state_machine.request_new_action(state)
+        action, err_msg = self.control_state_machine.request_new_action(state)
+        if action is None:
+            return False, err_msg
         action.sleep_until_complete(session=session)
         return action.success, f"Completed with state: {action.cur_state_info.state}"
 
@@ -1983,9 +2225,69 @@ class HWPSupervisor:
             'outlets': self.driver_iboot_outlets,
         }
         state = ControlState.DisableDriverBoard(**kw)
-        action = self.control_state_machine.request_new_action(state)
+        action, err_msg = self.control_state_machine.request_new_action(state)
+        if action is None:
+            return False, err_msg
         action.sleep_until_complete(session=session)
         return action.success, f"Completed with state: {action.cur_state_info.state}"
+
+    def power_cycle_gripper(self, session, params):
+        """power_cycle_gripper()
+
+        **Task** - Power cycle gripper electronics
+
+        Notes
+        --------
+
+        Example of ``session.data``::
+
+            >>> session['data']
+            {'action':
+                {'action_id': 3,
+                'completed': True,
+                'cur_state': {'class': 'Done', 'msg': None, 'success': True},
+                'state_history': List[ConrolState],
+                'success': False}
+            }
+        """
+        kw = {
+            'gripper_power_agent_type': self.gripper_power_agent_type,
+            'outlets': self.gripper_iboot_outlets,
+        }
+        state = ControlState.PowerCycleGripper(**kw)
+        action, err_msg = self.control_state_machine.request_new_action(state)
+        if action is None:
+            return False, err_msg
+        action.sleep_until_complete(session=session)
+        return action.success, f"Completed with state: {action.cur_state_info.state}"
+
+    @ocs_agent.param('enable', type=bool, default=None)
+    def update_shutdown(self, session, params):
+        """update_shutdown(enable=None)
+
+        **Task** - Update HWP shutdown parameters.
+
+        Args
+        -------
+        enable : bool
+            If True, enable HWP shutdown checks. If False, disables the
+            shutdown checks until re-enabled or the agent is restarted.
+            This will not revert the shutdown mode to normal if the agent is
+            already in the shutdown mode. Use cancel_shutdown to do so.
+
+        """
+        if params['enable'] is not None:
+            self.shutdown_enabled = params['enable']
+            self.log.info(f'Shutdown {"enabled" if self.shutdown_enabled else "disabled"}')
+
+        return True, 'Params updated.'
+
+    def cancel_shutdown(self, session, params):
+        """cancel_shutdown()
+        **Task** - Cancels shutdown mode
+        """
+        self.shutdown_mode = False
+        return True, "Cancelled shutdown mode"
 
 
 def make_parser(parser=None):
@@ -2092,6 +2394,51 @@ def make_parser(parser=None):
         help="Whether the PID 'forward' direction is cw or ccw. "
              "cw or ccw is defined when hwp is viewed from the sky side."
     )
+    pgroup.add_argument(
+        '--spin-up-freq-tol', type=float, default=0.05,
+        help="Frequency tolerance (Hz) for pid_to_freq task",
+    )
+    pgroup.add_argument(
+        '--spin-up-freq-tol-duration', type=float, default=10.0,
+        help="Frequency tolerance duration (sec) for pid_to_freq task",
+    )
+    pgroup.add_argument(
+        '--spin-down-freq-tol', type=float, default=0.05,
+        help="Frequency tolerance (Hz) for pmx_off task",
+    )
+    pgroup.add_argument(
+        '--spin-down-freq-tol-duration', type=float, default=30.0,
+        help="Frequency tolerance duration (sec) for pmx_off task",
+    )
+    pgroup.add_argument(
+        '--brake-freq-tol', type=float, default=0.05,
+        help="Frequency tolerance (Hz) for brake task",
+    )
+    pgroup.add_argument(
+        '--brake-freq-tol-duration', type=float, default=10.0,
+        help="Frequency tolerance duration (sec) for brake task",
+    )
+    pgroup.add_argument(
+        '--brake-voltage', type=float, default=10.0,
+        help="Voltage to use when braking the HWP",
+    )
+    pgroup.add_argument(
+        '--max-brake-duration', type=float, default=None,
+        help="Maximum duration (sec) for brake task",
+    )
+    pgroup.add_argument(
+        '--disable-shutdown', action='store_true',
+        help="Disable shutdown before startup.",
+    )
+    pgroup.add_argument(
+        '--shutdown-no-data-timeout', type=float, default=15 * 60,
+        help="Time(sec) after which a 'no_data' action should trigger a shutdown"
+    )
+    pgroup.add_argument(
+        '--shutdown-delay', type=float, default=15 * 60,
+        help="Time(sec) to delay the supervisor shutdown to let "
+             "other hwp shutdown protocols finish"
+    )
     return parser
 
 
@@ -2117,7 +2464,10 @@ def main(args=None):
     agent.register_task('ungrip_hwp', hwp.ungrip_hwp)
     agent.register_task('enable_driver_board', hwp.enable_driver_board)
     agent.register_task('disable_driver_board', hwp.disable_driver_board)
+    agent.register_task('power_cycle_gripper', hwp.power_cycle_gripper)
     agent.register_task('abort_action', hwp.abort_action)
+    agent.register_task('update_shutdown', hwp.update_shutdown)
+    agent.register_task('cancel_shutdown', hwp.cancel_shutdown)
 
     runner.run(agent, auto_reconnect=True)
 
