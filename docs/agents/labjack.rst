@@ -58,6 +58,7 @@ available arguments::
            ['--mode', 'acq'],
            ['--sampling-frequency', '700'],
            ['--output-channels', ['EIO2', 'EIO4']],
+           ['--output-idle-states', [0, 1]],           
            ]},
 
 You should assign your LabJack a static IP, you'll need to know that here.
@@ -165,12 +166,28 @@ on the `Modbus Map`_ page.
 
 Setting Outputs
 ---------------
-``set_output`` and ``pulse_output`` drive the lines listed in
-``--output-channels``, e.g. to move a latching RF switch, and can be used
-while ``acq`` is running. When the LabJack is initialized each of these
-lines is made an output and set low, so it never goes high on the way.
-Don't also list them in ``--active-channels``: reading a digital line by
-name makes it an input again.
+``set_output`` and ``pulse_output`` drive the LabJack's digital I/O lines.
+These are separate from ``--active-channels``, which lists the analog inputs
+(``AIN#``) that ``acq`` streams. List the lines the tasks may drive in
+``--output-channels``. A line can be named by its bank (``FIO#``, ``EIO#``,
+``CIO#`` or ``MIO#``) or by its ``DIO#`` number, e.g. ``EIO4`` or ``DIO12``.
+Which lines exist depends on the LabJack model; see LabJack's `Digital I/O`_
+documentation.
+
+Each line has an idle state, set with ``--output-idle-states`` as one 0 or 1
+per line, in the same order (all 0 if not given). When the LabJack is
+initialized, each line is made an output and set to its idle state in the
+same write, rather than being made an output first and set afterward. The
+Agent then checks with the LabJack that each line really is an output, and
+stops with an error if one isn't, e.g. if the model doesn't have that line.
+On a T4, the flexible lines (``FIO4``-``FIO7``, ``EIO0``-``EIO3``) must be
+configured as digital, not analog.
+
+``pulse_output`` switches a line away from its idle state for ``duration``
+seconds, then back. Both tasks can be used while ``acq`` is running.
+
+.. _Digital I/O: https://support.labjack.com/docs/13-0-digital-i-o-t-series-datasheet
+
 
 Example Client
 --------------
