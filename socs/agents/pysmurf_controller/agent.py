@@ -511,6 +511,12 @@ class PysmurfController:
         for more information on the sodetlib setup procedure and allowed
         keyword arguments.
 
+        Note that (possibly) in contrast to sodetlib's uxm_setup function, the
+        following defaults are passed through, by this function:
+
+        - ``modify_attens=False``
+
+
         Args
         -----
         bands : list, int
@@ -547,9 +553,15 @@ class PysmurfController:
                    'band_medians': List of median white noise for each band
                 }
             }
+
         """
-        if params['kwargs'] is None:
-            params['kwargs'] = {}
+        # Defaults -- overrides some undesireable behaviors of
+        # sodetlib/pysmurf.  If these are changed, update docstring.
+        kwargs = {
+            'modify_attens': False,
+        }
+        if params['kwargs'] is not None:
+            kwargs.update(params['kwargs'])
 
         with self.lock.acquire_timeout(0, job='uxm_setup') as acquired:
             if not acquired:
@@ -557,7 +569,7 @@ class PysmurfController:
 
             cfg = RunCfg(
                 func_name='run_uxm_setup',
-                kwargs={'bands': params['bands'], 'kwargs': params['kwargs']},
+                kwargs={'bands': params['bands'], 'kwargs': kwargs},
                 run_in_main_process=params['run_in_main_process'],
             )
             result = run_smurf_func(cfg)
