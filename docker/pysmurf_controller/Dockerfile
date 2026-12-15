@@ -1,4 +1,4 @@
-FROM simonsobs/so_smurf_base:v0.1.2
+FROM simonsobs/so_smurf_base:v0.1.3
 
 #################################################################
 # sodetlib Install
