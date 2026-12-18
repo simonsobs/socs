@@ -623,8 +623,8 @@ class ModbusDeviceAgent:
         register is missing if it could not be read or its value was
         rejected as out of range, and "fields" is empty while the device is
         disconnected. Clients should not assume every register is present.
-        See the files in ``socs/agents/modbus/sample_configs/`` for example
-        register names and units.
+        See the Configuration section of the Modbus Agent docs page for how
+        register names and units are defined.
 
         "timestamp" is the time of the last successful read cycle, and
         "connection" records the last attempt to reach the device.
@@ -734,9 +734,9 @@ def make_parser(parser=None):
                         help="Starting action for the agent.")
     pgroup.add_argument("--configdir", type=str,
                         help="Path to directory containing .yaml config files.")
-    pgroup.add_argument("--sample_interval", type=float, default=10.,
+    pgroup.add_argument("--sample-interval", type=float, default=10.,
                         help="Time between samples in seconds.")
-    pgroup.add_argument("--unit_id", type=int, default=1,
+    pgroup.add_argument("--unit-id", type=int, default=1,
                         help="Modbus unit id for module.")
     pgroup.add_argument("--timeout", type=float, default=1,
                         help="Communication timeout period in seconds.")

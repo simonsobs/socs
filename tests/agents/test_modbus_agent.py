@@ -1,4 +1,3 @@
-import os
 import struct
 
 import pytest
@@ -10,8 +9,36 @@ from socs.agents.modbus.agent import (ModbusDevice, ReadBlock, interp_float,
                                       interp_unsigned_quad_reg,
                                       make_bin_reader, twos)
 
-SAMPLE_CONFIG_DIR = os.path.join(os.path.dirname(__file__), '..', '..',
-                                 'socs', 'agents', 'modbus', 'sample_configs')
+# Same as the "Configuration Example" in docs/agents/modbus.rst
+EXAMPLE_CONFIG = """\
+read_len: 6
+read_start: 3150
+read_type: input
+registers:
+  Temp:
+    offset: 0
+    read_as: 32S
+    scale: .01
+    units: "degC"
+  Humidity:
+    offset: 2
+    read_as: 32U
+    scale: .01
+    units: "%"
+  Alarms:
+    offset: 4
+    read_as: 32U
+    units: ""
+  EStop:
+    offset: 4
+    read_as: bin 1
+    units: ""
+  GasSensorAlarm:
+    offset: 4
+    read_as: bin 2
+    units: ""
+block_name: SampleBlock
+"""
 
 
 def float_to_regs(value):
@@ -242,8 +269,14 @@ def test_read_block_invalid_config(change):
         ReadBlock(config)
 
 
-def test_build_config_from_sample_configs(monkeypatch):
-    monkeypatch.setenv('OCS_CONFIG_DIR', os.path.abspath(SAMPLE_CONFIG_DIR))
-    blocks = ModbusDevice._build_config('.')
-    assert len(blocks) == 3
-    assert all(isinstance(block, ReadBlock) for block in blocks)
+def test_build_config_from_example_config(tmp_path, monkeypatch):
+    config_dir = tmp_path / 'modbus_configs'
+    config_dir.mkdir()
+    (config_dir / 'example.yaml').write_text(EXAMPLE_CONFIG)
+    monkeypatch.setenv('OCS_CONFIG_DIR', str(tmp_path))
+
+    blocks = ModbusDevice._build_config('modbus_configs')
+
+    assert len(blocks) == 1
+    assert blocks[0].name == 'SampleBlock'
+    assert len(blocks[0].functions) == 5

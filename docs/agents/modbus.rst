@@ -27,19 +27,19 @@ block to our ocs configuration file. Here is an example configuration block
 using all of the available arguments::
 
      {'agent-class': 'ModbusDeviceAgent',
-      'instance-id': 'diesel-leak-g0',
-      'arguments': [['--host', '192.168.68.230'],
+      'instance-id': 'modbus',
+      'arguments': [['--host', '10.10.0.10'],
                     ['--port', 502],
                     ['--mode', 'acq'],
-                    ['--sample_interval', 10.],
-                    ['--unit_id', 199],
+                    ['--sample-interval', 10.],
+                    ['--unit-id', 199],
                     ['--timeout', 1.],
                     ['--configdir', 'modbus_configs/SpillSensors']]},
 
 .. note::
     The ``--host`` argument should be the IP address of the device on the network.
 
-    The ``--unit_id`` argument should be Modbus unit id of the device to be monitored.
+    The ``--unit-id`` argument should be Modbus unit id of the device to be monitored.
 
     The ``--configdir`` argument specifies a directory name for configuration files
     relative to the $OCS_CONFIG_DIR environment variable.
@@ -140,6 +140,39 @@ one-indexed. An example of reading different binary values out of the same regis
 
 Finally, the file must specify the 'block_name' key which is a description of what the continuous
 block of registers contains.
+
+Configuration Example
+---------------------
+Below is a full configuration file example that demonstrates the mixing of different data types
+in one block::
+
+    read_len: 6
+    read_start: 3150
+    read_type: input
+    registers:
+      Temp:
+        offset: 0
+        read_as: 32S
+        scale: .01
+        units: "degC"
+      Humidity:
+        offset: 2
+        read_as: 32U
+        scale: .01
+        units: "%"
+      Alarms:
+        offset: 4
+        read_as: 32U
+        units: ""
+      EStop:
+        offset: 4
+        read_as: bin 1
+        units: ""
+      GasSensorAlarm:
+        offset: 4
+        read_as: bin 2
+        units: ""
+    block_name: SampleBlock
 
 Agent API
 ---------
