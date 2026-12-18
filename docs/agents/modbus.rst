@@ -6,6 +6,9 @@
 Modbus Agent
 ====================
 
+.. image:: https://img.shields.io/badge/AI-assisted-orange
+   :alt: Agent written with AI assistance
+
 The Modbus Agent is an OCS Agent which monitors on-site equipment via ModbusTCP.
 
 .. argparse::

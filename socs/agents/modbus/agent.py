@@ -1,3 +1,5 @@
+# Code developed with AI assistance.
+
 import argparse
 import os
 import struct
