@@ -27,14 +27,14 @@ block to our ocs configuration file. Here is an example configuration block
 using all of the available arguments::
 
      {'agent-class': 'ModbusDeviceAgent',
-          'instance-id': 'modbus',
-          'arguments': [['--host', '192.168.68.230'],
-                        ['--port', 502],
-                        ['--mode', 'acq'],
-                        ['--sample_interval', 10.],
-                        ['--unit_id', 199],
-                        ['--timeout', 1.],
-                        ['--configdir', 'modbus_configs/SpillSensors']]},
+      'instance-id': 'diesel-leak-g0',
+      'arguments': [['--host', '192.168.68.230'],
+                    ['--port', 502],
+                    ['--mode', 'acq'],
+                    ['--sample_interval', 10.],
+                    ['--unit_id', 199],
+                    ['--timeout', 1.],
+                    ['--configdir', 'modbus_configs/SpillSensors']]},
 
 .. note::
     The ``--host`` argument should be the IP address of the device on the network.
