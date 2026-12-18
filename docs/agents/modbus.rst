@@ -27,7 +27,7 @@ block to our ocs configuration file. Here is an example configuration block
 using all of the available arguments::
 
      {'agent-class': 'ModbusDeviceAgent',
-          'instance-id': 'diesel-leak-g0',
+          'instance-id': 'modbus',
           'arguments': [['--host', '192.168.68.230'],
                         ['--port', 502],
                         ['--mode', 'acq'],
