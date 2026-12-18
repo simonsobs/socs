@@ -6,8 +6,8 @@
 LabJack Agent
 =============
 
-.. image:: https://img.shields.io/badge/AI-free-green
-   :alt: Agent written without AI assistance
+.. image:: https://img.shields.io/badge/AI-assisted-orange
+   :alt: Agent written with AI assistance
 
 LabJacks are generic devices for interfacing with different sensors, providing
 analog and digital inputs and outputs. They are then commanded and queried over
@@ -57,6 +57,8 @@ available arguments::
            ['--function-file', 'labjack-functions.yaml'],
            ['--mode', 'acq'],
            ['--sampling-frequency', '700'],
+           ['--output-channels', ['EIO2', 'EIO4']],
+           ['--output-idle-states', [0, 1]],
            ]},
 
 You should assign your LabJack a static IP, you'll need to know that here.
@@ -162,11 +164,34 @@ on the `Modbus Map`_ page.
 .. _this page: https://labjack.com/support/software/applications/t-series/kipling/register-matrix/configuring-reading-thermocouple
 .. _Modbus Map: https://labjack.com/support/software/api/modbus/modbus-map
 
+Setting Outputs
+---------------
+``set_output`` and ``pulse_output`` drive the LabJack's digital I/O lines.
+These are separate from ``--active-channels``, which lists the analog inputs
+(``AIN#``) that ``acq`` streams. List the lines the tasks may drive in
+``--output-channels``. A line can be named by its bank (``FIO#``, ``EIO#``,
+``CIO#`` or ``MIO#``) or by its ``DIO#`` number, e.g. ``EIO4`` or ``DIO12``.
+Which lines exist depends on the LabJack model; see LabJack's `Digital I/O`_
+documentation.
+
+Each line has an idle state, set with ``--output-idle-states`` as one 0 or 1
+per line, in the same order (all 0 if not given). When the LabJack is
+initialized, each line is made an output and set to its idle state in the
+same write, rather than being made an output first and set afterward. The
+Agent then checks with the LabJack that each line really is an output, and
+stops with an error if one isn't, e.g. if the model doesn't have that line.
+On a T4, the flexible lines (``FIO4``-``FIO7``, ``EIO0``-``EIO3``) must be
+configured as digital, not analog.
+
+``pulse_output`` switches a line away from its idle state for ``duration``
+seconds, then back. Both tasks can be used while ``acq`` is running.
+
+.. _Digital I/O: https://support.labjack.com/docs/13-0-digital-i-o-t-series-datasheet
+
+
 Example Client
 --------------
-Since labjack functionality is currently limited to acquiring data, which can
-enabled on startup, users are likely to rarely need a client. This example
-shows the basic acquisition functionality:
+This example shows basic acquisition and pulsing an output:
 
 .. code-block:: python
 
@@ -185,6 +210,10 @@ shows the basic acquisition functionality:
     time.sleep(1)
     status, message, session = lj.acq.status()
     print(session["data"])
+
+    # Pulse an output high for 0.2 s (must be in --output-channels)
+    lj.pulse_output.start(channel='EIO4', duration=0.2)
+    lj.pulse_output.wait()
 
     # Stop acqusition
     lj.acq.stop()

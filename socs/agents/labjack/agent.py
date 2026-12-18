@@ -1,3 +1,4 @@
+# Code developed with AI assistance.
 import argparse
 import csv
 import os
@@ -167,15 +168,29 @@ class LabJackAgent:
             'T7-all', 'T4-all', or list of channels in form ['AIN0', 'AIN1'].
         function_file (str): Path to file for unit conversion.
         sampling_frequency (float): Sampling rate in Hz.
+        output_channels (list): Digital I/O lines the output tasks may
+            drive, e.g. ['EIO2', 'EIO4']. Defaults to none.
+        output_idle_states (list): State (0 or 1) each output line rests in,
+            in the same order as output_channels. Defaults to all 0.
 
     """
 
     def __init__(self, agent, ip_address, active_channels, function_file,
-                 sampling_frequency):
+                 sampling_frequency, output_channels=None,
+                 output_idle_states=None):
         self.active = True
         self.agent = agent
         self.log = agent.log
         self.lock = TimeoutLock()
+        # So outputs can be set while acq holds self.lock.
+        self.output_lock = TimeoutLock()
+        # Each output line and the state (0 or 1) it rests in.
+        output_channels = list(output_channels or [])
+        idle = list(output_idle_states or [0] * len(output_channels))
+        if len(idle) != len(output_channels):
+            raise ValueError('--output-idle-states needs one value per '
+                             'line in --output-channels')
+        self.outputs = dict(zip(output_channels, idle))
         self.ip_address = ip_address
         self.module = None
         self.ljf = LabJackFunctions()
@@ -269,6 +284,18 @@ class LabJackAgent:
                           "Serial number: %i, IP address: %s, Port: %i" %
                           (info[0], info[1], info[2],
                            ljm.numberToIP(info[3]), info[4]))
+
+            # Set every output line to its idle state before anything else
+            # uses it, and check that the LabJack made each one an output.
+            try:
+                error = self._setup_outputs(info[0])
+            except LJMError as e:
+                error = f"Failed to set up output lines {list(self.outputs)}: {e}"
+            if error:
+                self.log.error(error)
+                self.log.critical("Stopping reactor.")
+                reactor.callFromThread(reactor.stop)
+                return False, 'Initialization failed.'
 
         session.add_message("Labjack initialized")
 
@@ -417,6 +444,79 @@ class LabJackAgent:
         else:
             return False, 'acq is not currently running'
 
+    def _setup_outputs(self, device_type):
+        """Set each output line to its idle state; return an error or None."""
+        for ch, idle in self.outputs.items():
+            dio = ljm.nameToAddress(ch)[0] - 2000  # DIO0-22 live at 2000-2022
+            if not 0 <= dio <= 22:
+                return f"{ch} is not a digital I/O line"
+            # A T4 silently ignores digital writes to a line set to analog.
+            if (device_type == ljm.constants.dtT4
+                    and int(ljm.eReadName(self.handle, 'DIO_ANALOG_ENABLE')) >> dio & 1):
+                return f"{ch} is configured as an analog input"
+            ljm.eWriteName(self.handle, ch, idle)  # makes it an output, sets state
+            if not int(ljm.eReadName(self.handle, 'DIO_DIRECTION')) >> dio & 1:
+                return f"{ch} did not become an output on this LabJack"
+        return None
+
+    def _check_output(self, channel):
+        """Return an error message if channel can't be driven, else None."""
+        if not self.initialized:
+            return "LabJack not initialized, run init_labjack first."
+        if channel not in self.outputs:
+            return f"{channel!r} is not in --output-channels {list(self.outputs)}"
+        return None
+
+    @ocs_agent.param('channel', type=str)
+    @ocs_agent.param('value', type=int, check=lambda x: x in (0, 1))
+    def set_output(self, session, params):
+        """set_output(channel, value)
+
+        **Task** - Set a digital output line to 1 (high) or 0 (low).
+
+        Parameters:
+            channel (str): One of ``--output-channels``, e.g. 'EIO4'.
+            value (int): 1 for high, 0 for low.
+        """
+        error = self._check_output(params['channel'])
+        if error:
+            return False, error
+        with self.output_lock.acquire_timeout(5, job='set_output') as acquired:
+            if not acquired:
+                return False, f"{self.output_lock.job} is running"
+            ljm.eWriteName(self.handle, params['channel'], params['value'])
+        session.data = {'channel': params['channel'], 'value': params['value']}
+        return True, f"Set {params['channel']} to {params['value']}"
+
+    @ocs_agent.param('channel', type=str)
+    @ocs_agent.param('duration', type=float, check=lambda x: x > 0)
+    def pulse_output(self, session, params):
+        """pulse_output(channel, duration)
+
+        **Task** - Switch a digital output line away from its idle state for
+        ``duration`` seconds, then back. The line is returned to its idle
+        state even if something fails during the pulse.
+
+        Parameters:
+            channel (str): One of ``--output-channels``, e.g. 'EIO4'.
+            duration (float): Seconds the line stays away from its idle state.
+        """
+        channel = params['channel']
+        error = self._check_output(channel)
+        if error:
+            return False, error
+        idle = self.outputs[channel]
+        with self.output_lock.acquire_timeout(5, job='pulse_output') as acquired:
+            if not acquired:
+                return False, f"{self.output_lock.job} is running"
+            try:
+                ljm.eWriteName(self.handle, channel, 1 - idle)
+                time.sleep(params['duration'])
+            finally:
+                ljm.eWriteName(self.handle, channel, idle)
+        session.data = {'channel': channel, 'duration': params['duration']}
+        return True, f"Pulsed {channel} for {params['duration']} s"
+
     def acq_reg(self, session, params=None):
         """acq_reg(sampling_frequency=2.5)
 
@@ -541,6 +641,15 @@ def make_parser(parser=None):
     pgroup.add_argument('--mode', default='acq',
                         choices=['idel', 'acq', 'acq_reg'], help=acq_txt)
 
+    pgroup.add_argument('--output-channels', default=[], nargs='+',
+                        help='Digital I/O lines set_output and pulse_output '
+                             'may drive, e.g. ["EIO2", "EIO4"].')
+    pgroup.add_argument('--output-idle-states', type=int, choices=[0, 1],
+                        nargs='+', default=None,
+                        help='State (0 or 1) each output line is set to at '
+                             'init and returns to after a pulse, in the same '
+                             'order as --output-channels. Defaults to all 0.')
+
     return parser
 
 
@@ -570,11 +679,15 @@ def main(args=None):
                            ip_address=ip_address,
                            active_channels=active_channels,
                            function_file=function_file,
-                           sampling_frequency=sampling_frequency)
+                           sampling_frequency=sampling_frequency,
+                           output_channels=args.output_channels,
+                           output_idle_states=args.output_idle_states)
 
     agent.register_task('init_labjack',
                         sensors.init_labjack,
                         startup=init_params)
+    agent.register_task('set_output', sensors.set_output)
+    agent.register_task('pulse_output', sensors.pulse_output)
     agent.register_process('acq', sensors.acq, sensors._stop_acq)
     agent.register_process('acq_reg', sensors.acq_reg,
                            sensors._stop_acq)
